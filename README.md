@@ -148,7 +148,7 @@ python3 -B tests/smoke_agy.py --agy /absolute/path/to/agy --delay 0.1 --test-sea
 ## 兼容性与限制
 
 - 在 Paseo `0.18.2` 上验证；AGY 升级后应重新确认流内错误格式与心跳行为。
-- provider 通过 `connector` 自行启动适配器进程，因此不支持 ACP 的 launch wrap（`session.launch_wrap`）。需要该能力时请用 `agents.providers["agy-magpie"].command` 覆盖为标准命令式启动。
+- provider 通过 `connector` 自行启动适配器进程，因此不支持 ACP 的 launch wrap（`session.launch_wrap`），也不接收会话级的环境变量覆盖；适配器进程沿用 daemon 环境并为 AGY 注入网关变量。需要 launch wrap 时请用 `agents.providers["agy-magpie"].command` 覆盖为标准命令式启动。
 - 上游服务的可用性、配额与计费由 Magpie 网关决定。
 - Windows 分支按上表默认值；其他安装布局请在设置中填写绝对路径。
 
