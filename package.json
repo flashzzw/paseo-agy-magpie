@@ -1,7 +1,7 @@
 {
   "name": "paseo-agy-magpie",
-  "version": "0.1.0",
-  "description": "Paseo provider plugin that runs Antigravity ACP against a Magpie model gateway, keeping the existing Python adapter.",
+  "version": "0.2.0",
+  "description": "Paseo plugin that manages the built-in Antigravity provider through a Magpie model gateway, with automatic catalog refresh and one-click restore.",
   "license": "MIT",
   "author": "flashzzw",
   "type": "module",
@@ -25,6 +25,7 @@
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "README.md",
     "LICENSE",
     "index.server.ts",
@@ -39,16 +40,23 @@
     "check:generated": "node server/sync-adapter.mjs --check",
     "pretypecheck": "npm run sync:adapter",
     "typecheck": "tsc --noEmit",
-    "test": "node --test server/sync-adapter.test.mjs"
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.18.2",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",
     "@getpaseo/protocol": "0.18.2",
+    "@tanstack/react-query": "^5.0.0",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
+    "@types/ws": "^8.18.2",
     "react": "19.2.3",
     "react-native": "0.86.3",
     "typescript": "^5.9.3",
+    "vitest": "^4.1.0",
     "zod": "^4.4.3"
   }
 }

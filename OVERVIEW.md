@@ -1,36 +1,39 @@
 # Antigravity · Magpie
 
-Adds a Paseo provider, "Antigravity · Magpie", that runs the Antigravity CLI in ACP mode and serves its models through a Magpie gateway. It is a separate provider, so it does not modify Paseo's built-in Antigravity entry.
+Manages Paseo's built-in Antigravity provider so `agy acp` runs against a Magpie model gateway, keeps the model catalog synchronized in the background, and lets you restore the original Antigravity configuration in one click.
 
 ## How it works
 
-The plugin bundles a small Python adapter. On each session or model-catalog request it writes the current settings into a private file and starts `agy acp` behind a local HTTP bridge. The bridge rewrites Gemini requests to the configured Magpie gateway, injects the selected reasoning level, keeps the client connection alive with SSE heartbeats while the gateway is slow, and forwards upstream errors unchanged. On session open it can merge a `magpie-web-search` MCP server into the MCP servers Paseo supplies.
+The plugin bundles a Python ACP adapter and materializes it under Paseo's private plugin data directory (`plugin-data/agy-magpie/`). When you apply settings, the plugin validates the configured Python and Antigravity CLI executables, backs up the existing `agents.providers.antigravity.command` override (if any), writes `adapter.json` with owner-only permissions, and updates `agents.providers.antigravity.command` through Paseo's configuration API without touching unrelated provider fields.
 
-The model catalog is the intersection of the gateway's `/v1/models` list and the models selected for AGY in `magpie-settings.json`. Each model keeps its full routed ID and exposes the gateway's reasoning levels.
+While managed mode is active, Paseo continues to run its built-in Antigravity provider—preserving existing Antigravity sessions, built-in tool call mapping, launch wraps, and session environment variables. Behind the scenes, the adapter queries Magpie's `/v1/models` endpoint, intersects it with the models enabled for AGY in `magpie-settings.json`, keeps full routed model IDs and reasoning levels, sends local SSE heartbeats while the gateway is slow, forwards upstream errors, cancels upstream requests when a turn stops, and merges `magpie-web-search` into ACP MCP servers.
+
+When background auto-refresh is enabled, the plugin periodically probes the adapter's catalog snapshot and calls Paseo's local daemon API to refresh the built-in `antigravity` provider whenever the snapshot changes or a prior refresh needs retry.
 
 ## Setup
 
-- Paseo 0.18.2 or newer.
+- Paseo 0.18.2 or newer, with `npm` available on the daemon host for preparation dependencies (`@getpaseo/client` and `ws`).
 - The Antigravity CLI, able to run `agy acp`.
-- Python 3.10 or newer on the host.
+- Python 3.10 or newer on the host (standard library only).
 - A reachable Magpie gateway and its `/v1/models` endpoint.
-- A Magpie gateway key stored in a file; the plugin records only the file path.
+- A Magpie gateway key stored in a local file; the plugin stores only the file path.
 - An AGY `magpie-settings.json` listing the models to expose.
 
-Settings cover the gateway URL, the key file path, the AGY settings file, the AGY and Python executables, the AGY profile and app-data directories, the upstream timeout, and the heartbeat interval. Absolute paths and home-relative paths are both accepted; empty values fall back to platform defaults for Linux and Windows.
+In **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl` and adjust optional paths (`keyFile`, `settingsFile`, `agyBinary`, `pythonBinary`, `profileDir`, `appDataDir`), timeouts, and auto-refresh interval. Empty path values fall back to Linux and Windows defaults. Choose **Apply** to take over the built-in Antigravity command, or **Restore** at any time to return to the backed-up command or Paseo's built-in default.
 
 ## Capabilities and data access
 
-- The plugin registers one ACP provider. Model and reasoning selection, sessions, prompts, permissions, cancellation, and persistence are handled by Paseo's ACP integration.
-- Prompts and tool results requested through a session are sent to the configured Magpie gateway. The plugin sends nothing to other destinations.
-- The gateway key is read from the configured file at request time and is not stored in plugin settings, source, logs, or conversation text.
-- The generated adapter configuration is written to the plugin's private data directory with owner-only permissions.
-- The adapter writes operational logs to the daemon's standard error stream without recording keys, prompts, or response bodies.
+- Modifies `agents.providers.antigravity.command` only when you explicitly apply managed mode, or when updating its own materialized adapter path after a plugin upgrade. External edits to `antigravity.command` are detected and are not overwritten automatically.
+- One-click restore reverts `antigravity.command` to the captured pre-plugin command (or removes the override so Paseo runs its default `agy acp`) while preserving other `antigravity` settings and metadata generation entries.
+- Background refresh connects only to the local Paseo daemon identified by `PASEO_HOME/paseo.pid` and `local-credential`, verifying the daemon's `serverId`.
+- Prompts and tool results from Antigravity sessions are sent to the configured Magpie gateway URL; the plugin sends nothing to other remote hosts.
+- The gateway key is read from `keyFile` at request time and is never written into plugin settings, `state.json`, source files, or error messages.
+- Generated adapter configuration (`adapter.json`) and management state (`state.json`) are stored under `plugin-data/agy-magpie/` with owner-only (`0600`) permissions.
 
 ## Limitations
 
-- The provider starts its own adapter process and does not support ACP launch wraps.
-- The plugin relies on the gateway's availability, quota, and billing; it is not affiliated with the gateway operator.
-- Behavior is verified against Paseo 0.18.2 and a current Antigravity CLI; later versions of the CLI may change the streaming error format or heartbeat behavior.
+- Removing the plugin does not automatically revert `agents.providers.antigravity.command` because daemon restarts and plugin reloads share the same cleanup lifecycle; use the Restore action before removing the plugin.
+- Availability, quota, and billing depend on your Magpie gateway operator.
+- Verified against Paseo 0.18.2 and a current Antigravity CLI; future CLI updates may change streaming error formats or heartbeat behavior.
 
-Setup steps and commands are documented in the README.
+Development commands and manual deployment instructions are documented in the README.

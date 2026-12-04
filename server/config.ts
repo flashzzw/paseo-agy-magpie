@@ -39,6 +39,9 @@ function platformDefault(python: boolean): string {
 }
 
 function validateGateway(url: string): string {
+  if (!url) {
+    throw new Error("gatewayUrl is not configured");
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
