@@ -1,0 +1,6 @@
+{
+  "id": "agy-magpie",
+  "name": "Antigravity · Magpie",
+  "description": "Run Antigravity ACP through a Magpie model gateway as a first-class Paseo provider.",
+  "requirements": { "paseo": ">=0.18.2" }
+}
