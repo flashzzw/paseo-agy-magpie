@@ -7,7 +7,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from agy_magpie.catalog import Catalog, CatalogError, Model, load_catalog
 
@@ -407,6 +407,22 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 401)
         self.assertNotIn("super-secret-token", str(raised.exception))
 
+    def test_settings_read_and_decode_failures_have_distinct_codes(self) -> None:
+        cases = (
+            (None, "settings_unreadable"),
+            (b"\xef\xbb\xbf{\xff}", "settings_invalid_json"),
+            (b"{", "settings_invalid_json"),
+        )
+        with patch("agy_magpie.catalog.urlopen") as opened:
+            for payload, code in cases:
+                with self.subTest(payload=payload):
+                    if payload is not None:
+                        self.settings_file.write_bytes(payload)
+                    with self.assertRaises(CatalogError) as failure:
+                        load_catalog("https://gateway.example", "test-token", self.settings_file)
+                    self.assertEqual(failure.exception.code, code)
+            opened.assert_not_called()
+
     def test_catalog_helpers_keep_a_stable_sorted_shape(self) -> None:
         models = (
             Model(id="z/model", name="Z", levels=()),
@@ -429,6 +445,42 @@ class CatalogTests(unittest.TestCase):
                 "default_level": "auto",
             },
         )
+
+    def test_network_error_has_a_stable_code(self) -> None:
+        self.write_settings([("acme/hero", None)], None)
+        with patch("agy_magpie.catalog.urlopen", side_effect=URLError("unavailable")):
+            with self.assertRaises(CatalogError) as failure:
+                load_catalog("https://gateway.example", "test-token", self.settings_file)
+        self.assertEqual(failure.exception.code, "gateway_unreachable")
+
+    def test_rejects_catalog_larger_than_four_mebibytes(self) -> None:
+        self.write_settings([("acme/hero", None)], None)
+        remote = FakeResponse(b" " * (4 * 1024 * 1024 + 1))
+        with patch("agy_magpie.catalog.urlopen", return_value=remote):
+            with self.assertRaises(CatalogError) as failure:
+                load_catalog("https://gateway.example", "test-token", self.settings_file)
+        self.assertEqual(failure.exception.code, "gateway_catalog_too_large")
+
+    def test_rejects_duplicate_model_ids(self) -> None:
+        self.write_settings([("acme/hero", None)], None)
+        remote = response([{"id": "acme/hero"}, {"id": "acme/hero"}])
+        with patch("agy_magpie.catalog.urlopen", return_value=remote):
+            with self.assertRaises(CatalogError) as failure:
+                load_catalog("https://gateway.example", "test-token", self.settings_file)
+        self.assertEqual(failure.exception.code, "gateway_invalid_payload")
+        self.assertEqual(failure.exception.field, "duplicate id acme/hero")
+
+    def test_rejects_invalid_gateway_urls_before_connecting(self) -> None:
+        self.write_settings([("acme/hero", None)], None)
+        with patch("agy_magpie.catalog.urlopen") as opened:
+            for url in ("ftp://gateway.example", "https:///base", "https://gateway.example:0",
+                        "https://[invalid", "https://u:p@gateway.example", "https://gateway.example?x=1",
+                        "https://gateway.example#", "https://gateway.example:65536"):
+                with self.subTest(url=url):
+                    with self.assertRaises(CatalogError) as failure:
+                        load_catalog(url, "test-token", self.settings_file)
+                    self.assertEqual(failure.exception.code, "gateway_invalid_url")
+            opened.assert_not_called()
 
 
 if __name__ == "__main__":

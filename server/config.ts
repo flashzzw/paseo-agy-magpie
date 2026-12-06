@@ -1,104 +1,89 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { URL } from "node:url";
+import type { ResolvedPaths } from "../shared/rpc";
 import type { AgyMagpieSettings } from "../shared/settings";
+import { validateAppDataDir, validateGatewayUrl } from "../shared/validation";
 
-/** Absolute, resolved adapter configuration handed to `adapter/launch.py`. */
-export interface AdapterConfig {
+type PathSettings = Pick<AgyMagpieSettings, "keyFile" | "settingsFile" | "agyBinary" | "pythonBinary" | "profileDir">;
+
+/** Resolved settings used to run the adapter and generate its configuration file. */
+export interface AdapterConfig extends PathSettings {
   gatewayUrl: string;
-  keyFile: string;
-  settingsFile: string;
-  agyBinary: string;
-  pythonBinary: string;
-  profileDir: string;
   appDataDir: string;
-  timeout: number;
-  heartbeat: number;
+  upstreamTimeoutSeconds: number;
+  heartbeatSeconds: number;
 }
 
-function expand(value: string): string {
+function expand(value: string, home: string): string {
   const trimmed = value.trim();
-  if (!trimmed) return "";
-  if (trimmed === "~") return homedir();
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return join(homedir(), trimmed.slice(2));
-  }
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return join(home, trimmed.slice(2));
   return trimmed;
 }
 
-function localAppData(): string {
-  return process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+export function describeDefaultPaths(): ResolvedPaths {
+  return describeResolvedPaths({ keyFile: "", settingsFile: "", agyBinary: "", pythonBinary: "", profileDir: "" });
 }
 
-function platformDefault(python: boolean): string {
-  if (process.platform === "win32") {
-    return python ? "python.exe" : join(localAppData(), "agy", "bin", "agy.exe");
-  }
-  return python ? "/usr/bin/python3" : join(homedir(), ".local", "bin", "agy");
-}
-
-function validateGateway(url: string): string {
-  if (!url) {
-    throw new Error("gatewayUrl is not configured");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error("gatewayUrl must be an absolute http(s) URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("gatewayUrl must use http or https");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("gatewayUrl must not embed credentials");
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error("gatewayUrl must not contain a query or fragment");
-  }
-  return url.replace(/\/+$/, "");
-}
-
-/** Turns stored settings into a complete, validated adapter configuration. */
-export function resolveAdapterConfig(values: AgyMagpieSettings): AdapterConfig {
-  const gatewayUrl = validateGateway(values.gatewayUrl.trim());
-  if (!gatewayUrl) throw new Error("gatewayUrl is not configured");
-
-  const appDataDir = values.appDataDir.trim() || "antigravity-acp";
-  if (appDataDir.includes("/") || appDataDir.includes("\\") || appDataDir === "." || appDataDir === "..") {
-    throw new Error("appDataDir must be one directory name");
-  }
-
+export function describeResolvedPaths(values: PathSettings): ResolvedPaths {
+  const home = homedir();
   const windows = process.platform === "win32";
+  const agyDefault = windows
+    ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "agy", "bin", "agy.exe")
+    : join(home, ".local", "bin", "agy");
+  const profileDefault = windows ? "" : join(home, ".local", "share", "paseo", "antigravity-acp", "profile");
+
   return {
-    gatewayUrl,
-    keyFile: expand(values.keyFile) || join(homedir(), ".config", "paseo", "agy-magpie.key"),
-    settingsFile: expand(values.settingsFile) || join(homedir(), ".gemini", "antigravity-cli", "magpie-settings.json"),
-    agyBinary: expand(values.agyBinary) || platformDefault(false),
-    pythonBinary: expand(values.pythonBinary) || platformDefault(true),
-    profileDir: expand(values.profileDir) || (windows ? "" : join(homedir(), ".local", "share", "paseo", "antigravity-acp", "profile")),
-    appDataDir,
-    timeout: values.upstreamTimeoutSeconds,
-    heartbeat: values.heartbeatSeconds,
+    platform: process.platform,
+    keyFile: expand(values.keyFile, home) || join(home, ".config", "paseo", "agy-magpie.key"),
+    settingsFile: expand(values.settingsFile, home) || join(home, ".gemini", "antigravity-cli", "magpie-settings.json"),
+    agyBinary: expand(values.agyBinary, home) || agyDefault,
+    pythonBinary: expand(values.pythonBinary, home) || (windows ? "python.exe" : "/usr/bin/python3"),
+    profileDir: expand(values.profileDir, home) || profileDefault,
   };
 }
 
-/** Atomically writes the adapter configuration with owner-only permissions. */
+export function resolveAdapterConfig(values: AgyMagpieSettings): AdapterConfig {
+  const gatewayUrl = validateGatewayUrl(values.gatewayUrl);
+  if (!gatewayUrl.ok) throw new Error(gatewayUrl.message);
+  const appDataDir = validateAppDataDir(values.appDataDir);
+  if (!appDataDir.ok) throw new Error(appDataDir.message);
+
+  const paths = describeResolvedPaths(values);
+  return {
+    gatewayUrl: gatewayUrl.value,
+    keyFile: paths.keyFile,
+    settingsFile: paths.settingsFile,
+    agyBinary: paths.agyBinary,
+    pythonBinary: paths.pythonBinary,
+    profileDir: paths.profileDir,
+    appDataDir: appDataDir.value,
+    upstreamTimeoutSeconds: values.upstreamTimeoutSeconds,
+    heartbeatSeconds: values.heartbeatSeconds,
+  };
+}
+
+/** Atomically writes the Python adapter configuration with owner-only permissions. */
 export function writeAdapterConfig(target: string, config: AdapterConfig): void {
-  const payload: Record<string, unknown> = {
+  const payload = {
     gatewayUrl: config.gatewayUrl,
     keyFile: config.keyFile,
     settingsFile: config.settingsFile,
     agyBinary: config.agyBinary,
     appDataDir: config.appDataDir,
-    upstreamTimeoutSeconds: config.timeout,
-    heartbeatSeconds: config.heartbeat,
+    upstreamTimeoutSeconds: config.upstreamTimeoutSeconds,
+    heartbeatSeconds: config.heartbeatSeconds,
+    ...(config.profileDir ? { profileDir: config.profileDir } : {}),
   };
-  if (config.profileDir) payload.profileDir = config.profileDir;
 
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, target);
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, target);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }

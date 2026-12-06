@@ -1,20 +1,24 @@
-import type { PaseoApi } from "@getpaseo/client";
-import { join, resolve, sep } from "node:path";
-import {
-  TARGET_PROVIDER_ID,
-  type BackupSummary,
-  type ManagementMode,
-  type ManagerStatus,
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import type { z } from "zod";
+import type {
+  applyInputSchema,
+  CatalogSummary,
+  ManagerStatus,
+  preflightInputSchema,
+  PreflightResult,
+  PreflightStep,
+  restoreInputSchema,
 } from "../shared/rpc";
-import type { AgyMagpieSettings } from "../shared/settings";
-import { resolveAdapterConfig, writeAdapterConfig, type AdapterConfig } from "./config";
-import { sanitizeErrorMessage, type AdapterProbe } from "./probe";
-import { emptyState, type ManagerState, type StateStore } from "./state";
-
-export interface PaseoControl {
-  config: Pick<PaseoApi["config"], "get" | "patch">;
-  providers: Pick<PaseoApi["providers"], "refresh">;
-}
+import { settingsSchema, type AgyMagpieSettings } from "../shared/settings";
+import { describeDefaultPaths, describeResolvedPaths, resolveAdapterConfig, writeAdapterConfig, type AdapterConfig } from "./config";
+import { sanitizeErrorMessage } from "./error-utils";
+import { buildManagedCommand, commandsEqual, isOwnManagedCommand, type PluginPaths } from "./paths";
+import { checkAdapterFiles, type AdapterProbe } from "./probe";
+import { createProviderControl, type AntigravityProviderControl, type PaseoControl } from "./provider-control";
+import { emptyState, type ManagerState, type StateReadResult, type StateStore } from "./state";
+import { deriveManagementMode, deriveManagerStatus } from "./status";
 
 export interface SettingsReader {
   read(): Promise<
@@ -24,521 +28,388 @@ export interface SettingsReader {
 }
 
 export interface ManagerOptions {
-  /** Plugin private data directory, e.g. `~/.paseo/plugin-data/agy-magpie`. */
-  root: string;
-  /** Absolute path to the materialized `launch.py`. */
+  paths: PluginPaths;
   launcher: string;
-  /** Absolute path to the generated `adapter.json`. */
-  adapterConfigPath: string;
   store: StateStore;
   probe: AdapterProbe;
   settings: SettingsReader;
+  checkFiles?: typeof checkAdapterFiles;
   now?: () => string;
 }
 
-export interface ApplyOptions {
-  force?: boolean;
-  skipVersionCheck?: boolean;
-}
+type ApplyOptions = z.input<typeof applyInputSchema>;
+type RestoreOptions = z.input<typeof restoreInputSchema>;
+type PreflightInput = z.input<typeof preflightInputSchema>;
+type SettingsSnapshot = {
+  values: AgyMagpieSettings;
+  config: AdapterConfig | null;
+  error: string | null;
+  revision: string;
+};
 
-export interface RestoreOptions {
-  target?: "backup" | "default";
-}
+const DEFAULT_SETTINGS = settingsSchema.parse({});
+const EXTERNAL_OVERRIDE = "内置 antigravity.command 已被外部修改，请先选择「重新接管」或「放弃托管」。";
+const PREFLIGHT_STEPS = ["config", "files", "runtime", "catalog"] as const;
 
-function normalizeForCompare(filePath: string): string {
-  const resolved = resolve(filePath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
+type CatalogUpdate = { state: ManagerState; refreshed: boolean };
 
-function isPathUnder(candidate: string, parentDir: string): boolean {
-  const normalizedCandidate = normalizeForCompare(candidate);
-  const normalizedParent = normalizeForCompare(parentDir);
-  const prefix = normalizedParent.endsWith(sep) ? normalizedParent : `${normalizedParent}${sep}`;
-  return normalizedCandidate.startsWith(prefix);
-}
-
-/** Builds the `agents.providers.antigravity.command` array managed by this plugin. */
-export function buildManagedCommand(
-  pythonBinary: string,
-  launcher: string,
-  adapterConfigPath: string,
-): string[] {
-  return [pythonBinary, launcher, "--config", adapterConfigPath, "acp"];
-}
-
-/** Returns true when `command` points to this plugin's materialized runtime and config. */
-export function isOwnManagedCommand(command: readonly string[] | null, root: string): boolean {
-  if (!command || command.length !== 5) return false;
-  if (command[2] !== "--config" || command[4] !== "acp") return false;
-  const launcher = command[1];
-  const configPath = command[3];
-  if (!launcher || !configPath) return false;
-  const runtimeDir = join(root, "runtime");
-  const expectedConfig = join(root, "adapter.json");
-  return (
-    isPathUnder(launcher, runtimeDir) &&
-    normalizeForCompare(configPath) === normalizeForCompare(expectedConfig)
-  );
-}
-
-export function commandsEqual(
-  left: readonly string[] | null,
-  right: readonly string[] | null,
-): boolean {
-  if (left === right) return true;
-  if (!left || !right || left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
-}
-
-function extractCommand(provider: unknown): string[] | null {
-  if (!provider || typeof provider !== "object" || Array.isArray(provider)) return null;
-  const raw = (provider as Record<string, unknown>).command;
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  if (!raw.every((item): item is string => typeof item === "string" && item.length > 0)) {
-    return null;
-  }
-  return [...raw];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function cloneWithoutCommand(provider: Record<string, unknown>): Record<string, unknown> {
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(provider)) {
-    if (key !== "command") next[key] = value;
-  }
-  return next;
-}
-
-function hasAntigravityMetadata(config: Record<string, unknown>): boolean {
-  const metadata = config.metadataGeneration;
-  if (!isRecord(metadata) || !Array.isArray(metadata.providers)) return false;
-  return metadata.providers.some(
-    (entry) => isRecord(entry) && entry.provider === TARGET_PROVIDER_ID,
-  );
-}
-
-/**
- * Coordinates Paseo's built-in `antigravity.command` override, restore backup,
- * and Magpie catalog refresh behind one serialized queue.
- */
 export class AntigravityManager {
   private pending: Promise<unknown> = Promise.resolve();
   private readonly lifetime = new AbortController();
+  private readonly listeners = new Set<(status: ManagerStatus) => void>();
   private refreshedSinceStart = false;
+  private appliedRevision: string | undefined;
+  private rejectedRevision: string | undefined;
   private readonly now: () => string;
 
   constructor(private readonly options: ManagerOptions) {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
+  get appliedSettingsRevision(): string | undefined {
+    return this.appliedRevision;
+  }
+
+  get rejectedSettingsRevision(): string | undefined {
+    return this.rejectedRevision;
+  }
+
   close(): Promise<unknown> {
     this.lifetime.abort();
+    this.listeners.clear();
     return this.pending;
   }
 
+  subscribeStatus(listener: (status: ManagerStatus) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private emitStatus(status: ManagerStatus): ManagerStatus {
+    for (const listener of this.listeners) {
+      try {
+        listener(status);
+      } catch {
+        // A disconnected or faulty subscriber must not affect the write or other subscribers.
+      }
+    }
+    return status;
+  }
+
   private queue<Result>(operation: () => Promise<Result>): Promise<Result> {
-    const next = this.pending.then(operation);
+    const next = this.pending.then(() => {
+      this.lifetime.signal.throwIfAborted();
+      return operation();
+    });
     this.pending = next.catch(() => undefined);
     return next;
   }
 
-  private async readSettingsSafe(): Promise<
-    | { ok: true; values: AgyMagpieSettings; config: AdapterConfig | null; configError: string | null }
-    | { ok: false; error: string }
-  > {
-    const state = await this.options.settings.read();
-    if (state.status !== "ready") {
-      return { ok: false, error: state.error };
+  private async readSettings(): Promise<SettingsSnapshot> {
+    const settings = await this.options.settings.read();
+    const { revision } = settings;
+    if (settings.status === "invalid") {
+      return { values: DEFAULT_SETTINGS, config: null, error: sanitizeErrorMessage(settings.error, "插件设置无效"), revision };
     }
+    const { values } = settings;
     try {
-      const config = resolveAdapterConfig(state.values);
-      return { ok: true, values: state.values, config, configError: null };
+      return { values, config: resolveAdapterConfig(values), error: null, revision };
     } catch (error) {
-      return {
-        ok: true,
-        values: state.values,
-        config: null,
-        configError: sanitizeErrorMessage(error, "插件配置无效"),
-      };
+      return { values, config: null, error: sanitizeErrorMessage(error, "插件设置无效"), revision };
     }
   }
 
-  private async readCurrentConfig(paseo: PaseoControl) {
-    const { config } = await paseo.config.get();
-    const rawConfig = config as unknown as Record<string, unknown>;
-    const providers = isRecord(rawConfig.providers) ? rawConfig.providers : {};
-    const entry = isRecord(providers[TARGET_PROVIDER_ID]) ? providers[TARGET_PROVIDER_ID] : undefined;
-    return {
-      rawConfig,
-      entry,
-      command: extractCommand(entry),
-    };
+  private commandFor(config: AdapterConfig): string[] {
+    const { launcher, paths } = this.options;
+    return buildManagedCommand(config.pythonBinary, launcher, paths.adapterConfigPath);
   }
 
-  private buildStatus(
-    state: ManagerState,
-    currentCommand: string[] | null,
-    settingsResult: Awaited<ReturnType<AntigravityManager["readSettingsSafe"]>>,
-  ): ManagerStatus {
-    const desiredCommand =
-      settingsResult.ok && settingsResult.config
-        ? buildManagedCommand(
-            settingsResult.config.pythonBinary,
-            this.options.launcher,
-            this.options.adapterConfigPath,
-          )
-        : null;
-
-    const ownCurrent = isOwnManagedCommand(currentCommand, this.options.root);
-    let mode: ManagementMode;
-    if (!state.managed) {
-      mode = ownCurrent ? "outdated" : "unmanaged";
-    } else if (currentCommand && desiredCommand && commandsEqual(currentCommand, desiredCommand)) {
-      mode = "active";
-    } else if (ownCurrent) {
-      mode = "outdated";
-    } else {
-      mode = "external_override";
+  private async checkVersionWithTemporaryConfig(config: AdapterConfig): Promise<string> {
+    const { paths, launcher, probe } = this.options;
+    const temporary = paths.preflightConfigPath(randomUUID());
+    try {
+      writeAdapterConfig(temporary, config);
+      return await probe.checkVersion(config, launcher, temporary, this.lifetime.signal);
+    } finally {
+      rmSync(temporary, { force: true });
     }
+  }
 
-    const canRestore = Boolean(state.managed || state.backup !== null || ownCurrent);
-    const settingsError = !settingsResult.ok
-      ? settingsResult.error
-      : settingsResult.configError;
-
-    return {
-      targetProvider: TARGET_PROVIDER_ID,
-      mode,
-      managed: state.managed,
-      canRestore,
+  private buildStatus(stateRead: StateReadResult, currentCommand: string[] | null, settings: SettingsSnapshot): ManagerStatus {
+    return deriveManagerStatus({
+      stateRead,
       currentCommand,
-      desiredCommand,
-      adapterConfigPath: this.options.adapterConfigPath,
-      backup: state.backup,
-      autoRefreshEnabled: settingsResult.ok ? settingsResult.values.autoRefreshEnabled : true,
-      refreshIntervalSeconds: settingsResult.ok ? settingsResult.values.refreshIntervalSeconds : 60,
-      catalog: state.lastCatalogSummary,
-      lastRefreshedAt: state.lastRefreshedAt,
-      lastError: state.lastError,
-      settingsError,
-    };
+      desiredCommand: settings.config ? this.commandFor(settings.config) : null,
+      paths: this.options.paths,
+      resolvedPaths: describeResolvedPaths(settings.values),
+      defaultPaths: describeDefaultPaths(),
+      settings: settings.values,
+      settingsError: settings.error,
+    });
   }
 
-  status(paseo: PaseoControl): Promise<ManagerStatus> {
-    return this.queue(async () => {
-      const [settingsResult, current] = await Promise.all([
-        this.readSettingsSafe(),
-        this.readCurrentConfig(paseo),
-      ]);
-      const state = this.options.store.read();
-      return this.buildStatus(state, current.command, settingsResult);
-    });
+  async status(paseo: PaseoControl): Promise<ManagerStatus> {
+    const [settings, current] = await Promise.all([this.readSettings(), createProviderControl(paseo).read()]);
+    return this.buildStatus(this.options.store.read(), current.command, settings);
   }
 
   apply(paseo: PaseoControl, input: ApplyOptions = {}): Promise<ManagerStatus> {
     return this.queue(async () => {
-      const settingsResult = await this.readSettingsSafe();
-      if (!settingsResult.ok) {
-        throw new Error(`插件设置无效：${settingsResult.error}`);
-      }
-      if (!settingsResult.config) {
-        throw new Error(`请先完善必填配置：${settingsResult.configError ?? "配置无效"}`);
+      const { paths, store } = this.options;
+      const settings = await this.readSettings();
+      const { config } = settings;
+      if (!config) {
+        this.rejectedRevision = settings.revision;
+        throw new Error(`请先完善插件设置：${settings.error}`);
       }
 
-      const config = settingsResult.config;
-      writeAdapterConfig(this.options.adapterConfigPath, config);
+      const stateRead = store.read();
+      if (stateRead.status === "corrupt" && !input.acknowledgeCorruptState) {
+        this.rejectedRevision = settings.revision;
+        throw new Error("插件状态文件 state.json 已损坏，继续覆盖可能无法保留接管前的原始备份，请明确确认后再接管。");
+      }
+      const { state } = stateRead;
+      const provider = createProviderControl(paseo);
+      const current = await provider.read();
+      const desired = this.commandFor(config);
+      if (deriveManagementMode(state, current.command, desired, paths) === "external_override" && !input.force) {
+        this.rejectedRevision = settings.revision;
+        throw new Error(EXTERNAL_OVERRIDE);
+      }
 
+      let agyVersion = state.agyVersion;
       if (!input.skipVersionCheck) {
-        await this.options.probe.checkVersion(
-          config,
-          this.options.launcher,
-          this.options.adapterConfigPath,
-          this.lifetime.signal,
-        );
-      }
-
-      const current = await this.readCurrentConfig(paseo);
-      const state = this.options.store.read();
-      const ownCurrent = isOwnManagedCommand(current.command, this.options.root);
-
-      if (state.managed && current.command && !ownCurrent && !input.force) {
-        throw new Error(
-          "内置 antigravity.command 已被外部修改。如确认覆盖，请选择「重新接管」；如需放弃托管，请选择「一键还原」。",
-        );
-      }
-
-      // Preserve the first pre-plugin command so repeated apply or plugin upgrades never clobber the backup.
-      let backup: BackupSummary | null = state.backup;
-      if (backup === null && !ownCurrent) {
-        backup = {
-          capturedAt: this.now(),
-          hadEntry: current.entry !== undefined,
-          previousCommand: current.command,
-        };
-      }
-
-      const desiredCommand = buildManagedCommand(
-        config.pythonBinary,
-        this.options.launcher,
-        this.options.adapterConfigPath,
-      );
-
-      if (!commandsEqual(current.command, desiredCommand)) {
-        await paseo.config.patch({
-          providers: {
-            [TARGET_PROVIDER_ID]: { command: desiredCommand } as Record<string, unknown>,
-          },
-        });
-        const verify = await this.readCurrentConfig(paseo);
-        if (!commandsEqual(verify.command, desiredCommand)) {
-          throw new Error("写入 antigravity.command 后校验未生效，请检查 Paseo 配置。");
+        try {
+          agyVersion = await this.checkVersionWithTemporaryConfig(config);
+        } catch (error) {
+          this.rejectedRevision = settings.revision;
+          throw error;
         }
       }
+      writeAdapterConfig(paths.adapterConfigPath, config);
 
-      let nextState: ManagerState = {
-        ...state,
-        version: 1,
-        managed: true,
-        managedCommand: desiredCommand,
-        backup,
-        lastError: null,
-      };
-      this.options.store.write(nextState);
+      let { backup } = state;
+      if (stateRead.status !== "corrupt" && backup === null && !isOwnManagedCommand(current.command, paths)) {
+        backup = { capturedAt: this.now(), hadEntry: current.entry !== undefined, previousCommand: current.command };
+      }
 
-      nextState = await this.probeAndRefreshLocked(paseo, config, nextState, true);
-      const after = await this.readCurrentConfig(paseo);
-      return this.buildStatus(nextState, after.command, settingsResult);
+      const command = commandsEqual(current.command, desired) ? current.command : await provider.setCommand(desired);
+      const applied: ManagerState = { ...state, managed: true, agyVersion, backup, lastError: null };
+      store.write(applied);
+      this.appliedRevision = settings.revision;
+      this.rejectedRevision = undefined;
+
+      const update = await this.probeAndRefreshLocked(provider, config, applied, true);
+      return this.emitStatus(this.buildStatus({ status: "ok", state: update.state }, command, settings));
     });
   }
 
   restore(paseo: PaseoControl, input: RestoreOptions = {}): Promise<ManagerStatus> {
     return this.queue(async () => {
       const target = input.target ?? "backup";
-      const [settingsResult, current] = await Promise.all([
-        this.readSettingsSafe(),
-        this.readCurrentConfig(paseo),
-      ]);
-      const state = this.options.store.read();
-      const ownCurrent = isOwnManagedCommand(current.command, this.options.root);
+      const { store, paths } = this.options;
+      const provider = createProviderControl(paseo);
+      const stateRead = store.read();
+      const { state } = stateRead;
+      const [settings, current] = await Promise.all([this.readSettings(), provider.read()]);
 
-      if (!state.managed && state.backup === null && !ownCurrent) {
-        return this.buildStatus(state, current.command, settingsResult);
+      let command = current.command;
+      const cleared = emptyState();
+      if (stateRead.status === "corrupt" && target === "backup") {
+        throw new Error("插件状态文件 state.json 已损坏，无法读取接管前的备份，请选择「恢复默认」或「放弃托管」。");
       }
+      const canRestore = stateRead.status === "corrupt" || state.managed || state.backup !== null || isOwnManagedCommand(command, paths);
+      if (target !== "abandon" && canRestore) {
 
-      const targetCommand =
-        target === "default" ? null : (state.backup?.previousCommand ?? null);
-
-      if (targetCommand !== null) {
-        await paseo.config.patch({
-          providers: {
-            [TARGET_PROVIDER_ID]: { command: targetCommand } as Record<string, unknown>,
-          },
-        });
-        const verify = await this.readCurrentConfig(paseo);
-        if (!commandsEqual(verify.command, targetCommand)) {
-          throw new Error("还原 antigravity.command 后校验失败，请检查 Paseo 配置。");
+        const targetCommand = target === "backup" ? (state.backup?.previousCommand ?? null) : null;
+        if (targetCommand === null) {
+          command = await provider.clearCommandPreservingExtras(current);
+        } else if (!commandsEqual(command, targetCommand)) {
+          command = await provider.setCommand(targetCommand);
         }
-      } else if (current.entry !== undefined && current.command !== null) {
-        // Two-step patch avoids a Paseo daemon-config-store quirk where sending
-        // `removeProviders` and `providers` in one patch omits the provider in memory.
-        const remaining = cloneWithoutCommand(current.entry);
-        const keepMetadata = hasAntigravityMetadata(current.rawConfig)
-          ? current.rawConfig.metadataGeneration
-          : undefined;
-
-        await paseo.config.patch({ removeProviders: [TARGET_PROVIDER_ID] });
-
-        const followUp: Record<string, unknown> = {};
-        if (Object.keys(remaining).length > 0) {
-          followUp.providers = { [TARGET_PROVIDER_ID]: remaining };
-        }
-        if (keepMetadata !== undefined) {
-          followUp.metadataGeneration = keepMetadata;
-        }
-        if (Object.keys(followUp).length > 0) {
-          await paseo.config.patch(followUp);
-        }
-
-        const verify = await this.readCurrentConfig(paseo);
-        if (verify.command !== null) {
-          throw new Error("清除 antigravity.command 覆盖失败，请检查 Paseo 配置。");
+        try {
+          await provider.refreshCatalog();
+        } catch (error) {
+          cleared.lastError = `已还原配置，但刷新内置 Antigravity 目录失败：${sanitizeErrorMessage(error, "请手动刷新")}`;
         }
       }
 
-      let lastError: string | null = null;
-      try {
-        await paseo.providers.refresh({ providers: [TARGET_PROVIDER_ID] });
-      } catch (error) {
-        lastError = `已还原配置，但刷新内置 Antigravity 目录失败：${sanitizeErrorMessage(error, "请手动刷新")}`;
+      const clearState = target === "abandon" || canRestore;
+      if (clearState) {
+        store.write(cleared);
+        this.refreshedSinceStart = false;
       }
-
-      this.refreshedSinceStart = false;
-      const cleared: ManagerState = {
-        ...emptyState(),
-        lastError,
-      };
-      this.options.store.write(cleared);
-
-      const after = await this.readCurrentConfig(paseo);
-      return this.buildStatus(cleared, after.command, settingsResult);
+      this.appliedRevision = undefined;
+      this.rejectedRevision = undefined;
+      return this.emitStatus(this.buildStatus(clearState ? { status: "ok", state: cleared } : stateRead, command, settings));
     });
   }
 
   refresh(paseo: PaseoControl): Promise<ManagerStatus> {
     return this.queue(async () => {
-      const settingsResult = await this.readSettingsSafe();
-      if (!settingsResult.ok) {
-        throw new Error(`插件设置无效：${settingsResult.error}`);
-      }
-      if (!settingsResult.config) {
-        throw new Error(`请先完善必填配置：${settingsResult.configError ?? "配置无效"}`);
-      }
+      const { paths, store } = this.options;
+      const { state } = store.read();
+      if (!state.managed) throw new Error("请先接管内置 Antigravity，再刷新模型目录。");
 
-      const config = settingsResult.config;
-      writeAdapterConfig(this.options.adapterConfigPath, config);
+      const provider = createProviderControl(paseo);
+      const [settings, current] = await Promise.all([this.readSettings(), provider.read()]);
+      const desired = settings.config ? this.commandFor(settings.config) : null;
+      if (deriveManagementMode(state, current.command, desired, paths) === "external_override") {
+        throw new Error(EXTERNAL_OVERRIDE);
+      }
+      if (!settings.config || !desired) throw new Error(`请先完善插件设置：${settings.error}`);
 
-      let state = this.options.store.read();
-      state = await this.syncManagedCommandLocked(paseo, config, state);
-      state = await this.probeAndRefreshLocked(paseo, config, state, true);
-      const after = await this.readCurrentConfig(paseo);
-      return this.buildStatus(state, after.command, settingsResult);
+      const commandChanged = !commandsEqual(current.command, desired);
+      if (commandChanged) await this.checkVersionWithTemporaryConfig(settings.config);
+      writeAdapterConfig(paths.adapterConfigPath, settings.config);
+      const command = commandChanged ? await provider.setCommand(desired) : current.command;
+      this.appliedRevision = settings.revision;
+      this.rejectedRevision = undefined;
+      const update = await this.probeAndRefreshLocked(provider, settings.config, state, true);
+      return this.emitStatus(this.buildStatus({ status: "ok", state: update.state }, command, settings));
     });
   }
 
-  /**
-   * Called by the background watcher and settings subscriber.
-   * Never hijacks an unmanaged or externally overridden `antigravity.command`.
-   */
+  async preflight(input: PreflightInput = {}): Promise<PreflightResult> {
+    const { paths, launcher, probe, checkFiles = checkAdapterFiles } = this.options;
+    const result: PreflightResult = { ok: false, checkedAt: this.now(), agyVersion: null, catalog: null, steps: [] };
+    const runStep = async (
+      id: PreflightStep["id"],
+      summary: string,
+      run: () => string | void | Promise<string | void>,
+    ) => {
+      try {
+        const detail = await run();
+        result.steps.push({ id, status: "pass", summary, detail: detail ?? null });
+        return true;
+      } catch (error) {
+        result.steps.push({ id, status: "fail", summary: `${summary}失败`, detail: sanitizeErrorMessage(error) });
+        for (const skipped of PREFLIGHT_STEPS.slice(result.steps.length)) {
+          result.steps.push({ id: skipped, status: "skip", summary: "前置检查未通过", detail: null });
+        }
+        return false;
+      }
+    };
+
+    let config: AdapterConfig | undefined;
+    const configPassed = await runStep("config", "插件配置校验", async () => {
+      if (input.settings !== undefined) {
+        config = resolveAdapterConfig(settingsSchema.parse(input.settings));
+      } else {
+        const saved = await this.readSettings();
+        if (!saved.config) throw new Error(saved.error ?? "插件设置无效");
+        config = saved.config;
+      }
+    });
+    if (!configPassed || !config) return result;
+    const checkedConfig = config;
+    if (!await runStep("files", "密钥和设置文件检查", () => checkFiles(checkedConfig, paths.root))) return result;
+
+    const temporary = paths.preflightConfigPath(randomUUID());
+    try {
+      if (!await runStep("runtime", "AGY 启动检查", async () => {
+        writeAdapterConfig(temporary, checkedConfig);
+        result.agyVersion = await probe.checkVersion(checkedConfig, launcher, temporary, this.lifetime.signal);
+        return result.agyVersion;
+      })) return result;
+
+      result.ok = await runStep("catalog", "Magpie 模型目录检查", async () => {
+        result.catalog = (await probe.readCatalog(checkedConfig, launcher, temporary, this.lifetime.signal)).summary;
+        return `共 ${result.catalog.modelCount} 个模型，默认模型 ${result.catalog.defaultModel ?? "未指定"}，默认思考档位 ${result.catalog.defaultLevel ?? "未指定"}`;
+      });
+      return result;
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  }
+
   backgroundTick(paseo: PaseoControl, options: { forceRefresh?: boolean } = {}): Promise<{
     ran: boolean;
     refreshed: boolean;
     error: string | null;
+    suspend?: boolean;
   }> {
     return this.queue(async () => {
-      const state = this.options.store.read();
-      if (!state.managed) {
-        return { ran: false, refreshed: false, error: null };
+      const { paths, store } = this.options;
+      const stateRead = store.read();
+      const { state } = stateRead;
+      const skipped = { ran: false, refreshed: false, error: null };
+      if (stateRead.status === "corrupt" || !state.managed) return { ...skipped, suspend: true };
+
+      const provider = createProviderControl(paseo);
+      const [settings, current] = await Promise.all([this.readSettings(), provider.read()]);
+      const desired = settings.config ? this.commandFor(settings.config) : null;
+      if (deriveManagementMode(state, current.command, desired, paths) === "external_override") {
+        this.emitStatus(this.buildStatus(stateRead, current.command, settings));
+        return { ...skipped, suspend: true };
       }
+      if (!settings.config || !desired) return skipped;
 
-      const settingsResult = await this.readSettingsSafe();
-      if (!settingsResult.ok || !settingsResult.config) {
-        return { ran: false, refreshed: false, error: null };
+      let command = current.command;
+      const commandChanged = !commandsEqual(command, desired);
+      try {
+        if (commandChanged) await this.checkVersionWithTemporaryConfig(settings.config);
+        writeAdapterConfig(paths.adapterConfigPath, settings.config);
+        if (commandChanged) command = await provider.setCommand(desired);
+      } catch (error) {
+        const failed = { ...state, lastError: sanitizeErrorMessage(error, "同步内置 Antigravity 失败") };
+        if (failed.lastError !== state.lastError) store.write(failed);
+        this.emitStatus(this.buildStatus({ status: "ok", state: failed }, command, settings));
+        return { ran: true, refreshed: false, error: failed.lastError };
       }
-
-      const current = await this.readCurrentConfig(paseo);
-      if (!isOwnManagedCommand(current.command, this.options.root)) {
-        // Respect external edits; do not overwrite or refresh behind the user's back.
-        return { ran: false, refreshed: false, error: null };
+      const force = Boolean(options.forceRefresh || commandChanged || !this.refreshedSinceStart || state.lastError !== null);
+      const update = await this.probeAndRefreshLocked(provider, settings.config, state, force);
+      if (update.state !== state || update.state.lastError !== null || commandChanged) {
+        this.emitStatus(this.buildStatus({ status: "ok", state: update.state }, command, settings));
       }
-
-      const config = settingsResult.config;
-      writeAdapterConfig(this.options.adapterConfigPath, config);
-      const synced = await this.syncManagedCommandLocked(paseo, config, state);
-
-      const previousHash = synced.lastCatalogHash;
-      const hadError = synced.lastError !== null;
-      const shouldForce = Boolean(options.forceRefresh || !this.refreshedSinceStart || hadError);
-      const updated = await this.probeAndRefreshLocked(paseo, config, synced, shouldForce);
-      const refreshed =
-        updated.lastError === null &&
-        (shouldForce || updated.lastCatalogHash !== previousHash);
-      return { ran: true, refreshed, error: updated.lastError };
+      return { ran: true, refreshed: update.refreshed, error: update.state.lastError };
     });
-  }
-
-  /** Updates `antigravity.command` in place if it still points to this plugin (e.g. plugin upgrade or python path change). */
-  private async syncManagedCommandLocked(
-    paseo: PaseoControl,
-    config: AdapterConfig,
-    state: ManagerState,
-  ): Promise<ManagerState> {
-    if (!state.managed) return state;
-    const current = await this.readCurrentConfig(paseo);
-    if (!isOwnManagedCommand(current.command, this.options.root)) {
-      return state;
-    }
-    const desiredCommand = buildManagedCommand(
-      config.pythonBinary,
-      this.options.launcher,
-      this.options.adapterConfigPath,
-    );
-    if (commandsEqual(current.command, desiredCommand)) {
-      return state;
-    }
-    await paseo.config.patch({
-      providers: {
-        [TARGET_PROVIDER_ID]: { command: desiredCommand } as Record<string, unknown>,
-      },
-    });
-    const nextState: ManagerState = {
-      ...state,
-      managedCommand: desiredCommand,
-    };
-    this.options.store.write(nextState);
-    return nextState;
   }
 
   private async probeAndRefreshLocked(
-    paseo: PaseoControl,
+    provider: AntigravityProviderControl,
     config: AdapterConfig,
     state: ManagerState,
     forceRefresh: boolean,
-  ): Promise<ManagerState> {
-    let probe;
+  ): Promise<CatalogUpdate> {
+    const { paths, store, launcher, probe } = this.options;
+    let summary = state.lastCatalogSummary;
+    let next = state;
+    let refreshed = false;
     try {
-      probe = await this.options.probe.readCatalog(
-        config,
-        this.options.launcher,
-        this.options.adapterConfigPath,
-        this.lifetime.signal,
-      );
+      const catalog = await probe.readCatalog(config, launcher, paths.adapterConfigPath, this.lifetime.signal);
+      summary = catalog.summary;
+      const hashChanged = state.lastCatalogHash !== catalog.hash;
+      if (forceRefresh || hashChanged) {
+        try {
+          await provider.refreshCatalog();
+        } catch (error) {
+          throw new Error(`刷新内置 Antigravity 目录失败：${sanitizeErrorMessage(error, "请重试")}`);
+        }
+        refreshed = true;
+        next = {
+          ...state,
+          lastCatalogHash: catalog.hash,
+          lastCatalogSummary: summary,
+          lastRefreshedAt: this.now(),
+          lastError: null,
+        };
+      } else if (state.lastError !== null || catalogSummaryChanged(state.lastCatalogSummary, summary)) {
+        next = { ...state, lastCatalogSummary: summary, lastError: null };
+      }
     } catch (error) {
-      const failed: ManagerState = {
-        ...state,
-        lastError: sanitizeErrorMessage(error, "读取 Magpie 模型目录失败"),
-      };
-      this.options.store.write(failed);
-      return failed;
+      const lastError = sanitizeErrorMessage(error, "读取 Magpie 模型目录失败");
+      if (state.lastError !== lastError || catalogSummaryChanged(state.lastCatalogSummary, summary)) {
+        next = { ...state, lastCatalogSummary: summary, lastError };
+      }
     }
-
-    const changed = state.lastCatalogHash !== probe.hash;
-    if (!forceRefresh && !changed) {
-      const unchanged: ManagerState = {
-        ...state,
-        lastCatalogSummary: probe.summary,
-        lastError: null,
-      };
-      this.options.store.write(unchanged);
-      return unchanged;
-    }
-
-    try {
-      await paseo.providers.refresh({ providers: [TARGET_PROVIDER_ID] });
-    } catch (error) {
-      const failed: ManagerState = {
-        ...state,
-        lastCatalogSummary: probe.summary,
-        lastError: `刷新内置 Antigravity 目录失败：${sanitizeErrorMessage(error, "请重试")}`,
-      };
-      this.options.store.write(failed);
-      return failed;
-    }
-
-    this.refreshedSinceStart = true;
-    const succeeded: ManagerState = {
-      ...state,
-      lastCatalogHash: probe.hash,
-      lastCatalogSummary: probe.summary,
-      lastRefreshedAt: this.now(),
-      lastError: null,
-    };
-    this.options.store.write(succeeded);
-    return succeeded;
+    if (next !== state) store.write(next);
+    if (refreshed) this.refreshedSinceStart = true;
+    return { state: next, refreshed };
   }
+}
+
+function catalogSummaryChanged(previous: CatalogSummary | null, next: CatalogSummary | null): boolean {
+  if (!previous || !next) return previous !== next;
+  return !isDeepStrictEqual({ ...previous, checkedAt: undefined }, { ...next, checkedAt: undefined });
 }

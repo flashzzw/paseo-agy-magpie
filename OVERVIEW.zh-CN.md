@@ -19,7 +19,7 @@
 - 存放于本地文件中的 Magpie 网关密钥（插件仅记录文件路径）。
 - AGY 使用的 `magpie-settings.json`。
 
-进入 **Settings → Plugins → Antigravity · Magpie**，填写 `gatewayUrl` 并按需调整路径（`keyFile`、`settingsFile`、`agyBinary`、`pythonBinary`、`profileDir`、`appDataDir`）、超时与自动刷新间隔；留空的路径会使用 Linux 或 Windows 默认值。点击应用即可接管内置 Antigravity，随时可点击一键还原恢复原配置或默认内置 `agy acp`。
+进入 **Settings → Plugins → Antigravity · Magpie**，填写 `gatewayUrl` 并按需调整路径（`keyFile`、`settingsFile`、`agyBinary`、`pythonBinary`、`profileDir`、`appDataDir`）、超时与自动刷新间隔；留空的路径会直接展示并采用当前宿主平台的默认解析路径。可先点击 **测试连接** 在不改动 `adapter.json` 的前提下执行四步预检，确认通过后一键接管内置 Antigravity，并可随时通过二次确认还原备份命令、恢复默认内置 `agy acp` 或放弃托管以保留外部命令。插件同时提供 Command Center 快捷命令用于打开设置或立即刷新模型目录。
 
 ## 能力与数据访问
 

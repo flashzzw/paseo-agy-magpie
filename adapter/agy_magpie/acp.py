@@ -1,6 +1,7 @@
 """Expose Magpie thinking choices while retaining agy's ACP session behavior."""
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from .gemini import DEFAULT
 
+LOG = logging.getLogger(__name__)
 THINKING_ID = 'magpie_thinking_level'
 LABELS = {DEFAULT: 'Auto', 'xhigh': 'Extra High'}
 MAGPIE_SEARCH = 'magpie-web-search'
@@ -118,7 +120,8 @@ class Relay:
 
     def decorate(self, message):
         result = message.get('result')
-        update = (message.get('params') or {}).get('update')
+        params = message.get('params')
+        update = params.get('update') if isinstance(params, dict) else None
         container = update if isinstance(update, dict) else result
         if not isinstance(container, dict):
             return
@@ -147,33 +150,52 @@ class Relay:
             for line in self.source:
                 try:
                     request = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
+                    LOG.warning('ACP input contains invalid JSON')
                     request = None
                 if isinstance(request, dict):
                     method = request.get('method')
-                    params = request.get('params') or {}
+                    params = request.get('params')
+                    params = params if isinstance(params, dict) else {}
                     if method == 'session/set_config_option' and params.get('configId') == THINKING_ID:
                         self.set_thinking(request, params.get('value'))
                         continue
                     if method == 'session/prompt':
                         self.options.begin_turn()
-                    if method in SESSION_OPEN_METHODS and self.search_mcp:
+                    if isinstance(method, str) and method in SESSION_OPEN_METHODS and self.search_mcp:
                         servers = params.get('mcpServers') or []
-                        if not any(server.get('name') == MAGPIE_SEARCH for server in servers):
+                        if isinstance(servers, list) and not any(
+                            isinstance(server, dict) and server.get('name') == MAGPIE_SEARCH for server in servers
+                        ):
                             request['params'] = dict(params, mcpServers=[*servers, self.search_mcp])
                             line = json.dumps(request) + '\n'
                 self.child.stdin.write(line)
                 self.child.stdin.flush()
-        except (OSError, ValueError):
+        except BrokenPipeError:
             pass
+        except (OSError, ValueError) as error:
+            LOG.warning('Failed to forward ACP input (%s)', type(error).__name__)
         finally:
-            with suppress(OSError):
+            try:
                 self.child.stdin.close()
+            except BrokenPipeError:
+                pass
+            except (OSError, ValueError) as error:
+                LOG.warning('Failed to close ACP input (%s)', type(error).__name__)
 
     def run(self):
         threading.Thread(target=self.forward_input, daemon=True).start()
         for line in self.child.stdout:
-            message = json.loads(line)
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except (ValueError, RecursionError):
+                LOG.warning('Ignoring non-JSON line from agy ACP stdout')
+                continue
+            if not isinstance(message, dict):
+                LOG.warning('Ignoring non-object message from agy ACP stdout')
+                continue
             self.decorate(message)
             self.emit(message)
         return self.child.wait(timeout=3)

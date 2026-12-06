@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, sep } from "node:path";
+import type { PluginPaths } from "./paths";
 
 export interface MaterializedAdapter {
   /** Absolute path to the materialized launch.py. */
@@ -21,10 +22,10 @@ function assertRelative(key: string): void {
 
 /**
  * Writes the bundled Python adapter into a content-addressed directory under
- * `root/runtime/<digest>`, so the plugin checkout is not needed at runtime and
+ * `paths.runtimeDir/<digest>`, so the plugin checkout is not needed at runtime and
  * a code change never reuses stale files. Files are written only when changed.
  */
-export function materializeAdapter(root: string, files: Readonly<Record<string, string>>): MaterializedAdapter {
+export function materializeAdapter(paths: PluginPaths, files: Readonly<Record<string, string>>): MaterializedAdapter {
   const hash = createHash("sha256");
   for (const key of Object.keys(files).sort()) {
     assertRelative(key);
@@ -34,7 +35,7 @@ export function materializeAdapter(root: string, files: Readonly<Record<string, 
     hash.update("\0");
   }
   const digest = hash.digest("hex");
-  const directory = join(root, "runtime", digest);
+  const directory = paths.runtimeEntryDir(digest);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
 
   for (const [key, content] of Object.entries(files)) {
@@ -45,10 +46,29 @@ export function materializeAdapter(root: string, files: Readonly<Record<string, 
     } catch {
       // Missing file: write it below.
     }
-    const temporary = `${target}.${process.pid}.tmp`;
-    writeFileSync(temporary, content, { mode: 0o600 });
-    renameSync(temporary, target);
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
+      renameSync(temporary, target);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
   }
 
-  return { launcher: join(directory, "launch.py"), digest };
+  try {
+    const historical = readdirSync(paths.runtimeDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name) && entry.name !== digest)
+      .map((entry) => {
+        const path = paths.runtimeEntryDir(entry.name);
+        return { path, mtime: statSync(path).mtimeMs };
+      })
+      .sort((left, right) => right.mtime - left.mtime);
+    for (const { path } of historical.slice(1)) {
+      rmSync(path, { recursive: true, force: true });
+    }
+  } catch {
+    // Runtime cleanup is opportunistic and may race another process.
+  }
+
+  return { launcher: paths.launcherFor(digest), digest };
 }

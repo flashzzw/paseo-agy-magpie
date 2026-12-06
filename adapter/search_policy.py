@@ -15,8 +15,12 @@ REASON = 'Use web_search from the magpie-web-search MCP server for web search.'
 
 
 def run_hook(source, target):
-    request = json.load(source)
-    if request.get('toolCall', {}).get('name') == BUILTIN_SEARCH:
+    try:
+        request = json.load(source)
+    except (ValueError, RecursionError):
+        return
+    tool_call = request.get('toolCall') if isinstance(request, dict) else None
+    if isinstance(tool_call, dict) and tool_call.get('name') == BUILTIN_SEARCH:
         target.write(json.dumps({'decision': 'deny', 'reason': REASON}) + '\n')
 
 
@@ -39,14 +43,16 @@ def install_hook(path, command):
         return False
     hooks[HOOK_NAME] = spec
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
-        staged = Path(file.name)
-        json.dump(hooks, file, indent=2, ensure_ascii=False)
-        file.write('\n')
+    staged = None
     try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+            staged = Path(file.name)
+            json.dump(hooks, file, indent=2, ensure_ascii=False)
+            file.write('\n')
         staged.replace(path)
     finally:
-        staged.unlink(missing_ok=True)
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     return True
 
 

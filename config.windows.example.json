@@ -1,7 +1,7 @@
 {
   "gatewayUrl": "http://<magpie-host>:8790",
-  "keyFile": "~/.config/paseo/agy-magpie.key",
-  "settingsFile": "~/.gemini/antigravity-cli/magpie-settings.json",
-  "agyBinary": "~/AppData/Local/agy/bin/agy.exe",
+  "keyFile": "C:\\Users\\YOUR_USERNAME\\.config\\paseo\\agy-magpie.key",
+  "settingsFile": "C:\\Users\\YOUR_USERNAME\\.gemini\\antigravity-cli\\magpie-settings.json",
+  "agyBinary": "C:\\Users\\YOUR_USERNAME\\AppData\\Local\\agy\\bin\\agy.exe",
   "appDataDir": "antigravity-acp"
 }

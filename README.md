@@ -39,8 +39,9 @@ paseo plugin ls agy-magpie --json
 
 安装启用后，进入 Paseo 的 **Settings → Plugins → Antigravity · Magpie**：
 
-1. 填写连接与适配器配置（至少填写 `gatewayUrl`，确认 `keyFile`、`settingsFile`、`agyBinary`、`pythonBinary`）。
-2. 点击 **保存并接管内置 Antigravity**。
+1. 填写核心连接配置（至少填写 `gatewayUrl`，留空路径项会直接展示当前宿主机实际生效的默认路径，高级路径与超时可在「高级路径与超时设置」中按需展开调整）。
+2. 可先点击 **测试连接** 执行四步预检（配置格式 → 本地密钥与设置文件 → Python 与 AGY 运行环境 → Magpie 网关与模型交集），预检使用独立临时配置，不改动正式 `adapter.json`。
+3. 确认无误后点击 **保存并接管**（或 **接管内置 Antigravity**）。
 
 插件会依次完成：
 
@@ -53,7 +54,7 @@ paseo plugin ls agy-magpie --json
 
 | 设置项 | 说明 | 默认（留空） |
 | --- | --- | --- |
-| `gatewayUrl` | Magpie 网关基地址，不含路径，例如 `http://<magpie-host>:8790`。必填。 | 无 |
+| `gatewayUrl` | Magpie 网关基地址（支持可选路径前缀，自动去除尾斜杠；不含凭据、查询参数或锚点），例如 `http://<magpie-host>:8790`。必填。 | 无 |
 | `keyFile` | 网关密钥文件路径。**只保存路径，不保存密钥本身。** | `~/.config/paseo/agy-magpie.key` |
 | `settingsFile` | AGY 使用的 Magpie 设置文件，用于计算模型交集。 | `~/.gemini/antigravity-cli/magpie-settings.json` |
 | `agyBinary` | AGY 可执行文件。 | Linux `~/.local/bin/agy`；Windows `%LOCALAPPDATA%\agy\bin\agy.exe` |
@@ -68,9 +69,9 @@ paseo plugin ls agy-magpie --json
 ## 后台目录刷新与升级自愈
 
 - 托管启用且 `autoRefreshEnabled` 开启时，插件在 daemon 子进程内按 `refreshIntervalSeconds` 运行 `launch.py --config adapter.json --catalog-json` 计算目录快照哈希。
-- 仅在 **启动后首次检查**、**快照发生变化** 或 **上次刷新失败待重试** 时调用本机 Paseo SDK 刷新内置 `antigravity`，避免无意义刷新；也可以在设置页点击 **立即刷新模型目录** 手动触发。
+- 仅在 **启动后首次检查**、**快照发生变化** 或 **上次刷新失败待重试** 时调用本机 Paseo SDK 刷新内置 `antigravity`，避免无意义刷新；设置页会通过订阅实时接收后台更新，也可在设置页点击 **立即刷新目录** 或通过 Command Center 快捷命令手动触发。
 - 通过 `paseo plugin update agy-magpie` 升级插件后，若内置 `antigravity.command` 仍指向本插件旧版本物化目录，插件启动时会自动将其更新到新版本的 `runtime/<digest>/launch.py`，无需重新接管。
-- 如果 `antigravity.command` 被外部手工改成其他命令，插件会进入 `external_override` 状态，停止后台自动覆盖，由用户在设置页决定 **重新接管** 或 **一键还原**。
+- 如果 `antigravity.command` 被外部手工改成其他命令，插件会进入 `external_override` 状态，暂停后台自动覆盖；用户可在设置页二次确认后选择 **重新接管**、**放弃托管（保留当前外部命令）** 或 **一键还原**。
 
 ## 一键还原与卸载
 
@@ -144,15 +145,15 @@ python3 -B tests/smoke_agy.py --agy /absolute/path/to/agy --delay 0.1 --test-sea
 | 路径 | 用途 |
 | --- | --- |
 | `paseo-plugin.json` | 插件清单（ID、名称、描述、翻译、build 步骤、Paseo 版本要求） |
-| `index.server.ts` | 注册 host 设置、托管 RPC（status/apply/restore/refresh）与后台刷新器 |
-| `index.client.tsx`、`client/settings.tsx` | 设置界面：托管状态、一键接管/还原、手动与自动目录刷新、模型预览 |
-| `shared/settings.ts`、`shared/rpc.ts` | Zod 设置与 RPC 契约 |
-| `server/manager.ts` | 串行协调器：预检、备份、接管、升级自愈、两阶段安全还原、目录刷新 |
-| `server/watcher.ts` | 后台目录轮询调度器（失败退避与安全停止） |
+| `index.server.ts` | 装配根：注册 host 设置、5 个托管/预检 RPC、实时状态订阅与后台刷新协调 |
+| `index.client.tsx`、`client/` | 设置页与 Command Center 快捷命令，含中英双语、状态总览、四步预检、分层配置、内联二次确认与模型目录浏览 |
+| `shared/settings.ts`、`shared/rpc.ts`、`shared/validation.ts` | Zod 设置/RPC/订阅契约与跨端统一校验 |
+| `server/manager.ts`、`server/status.ts`、`server/provider-control.ts` | 串行事务协调、纯函数状态派生、Paseo provider 两阶段补丁控制与四步预检 |
+| `server/watcher.ts`、`server/paths.ts`、`server/error-utils.ts` | 后台目录轮询调度器（失败退避与外部覆盖挂起）、统一路径布局与错误脱敏 |
 | `server/connection.ts`、`server/windows-pipe.ts` | 严格本机校验的 Paseo daemon 短连接（含 Windows 命名管道支持） |
-| `server/config.ts`、`server/state.ts`、`server/probe.ts` | 配置校验与 `0600` 写入、状态持久化、适配器版本与目录探测 |
-| `server/materialize.ts`、`server/adapter-source.ts`、`server/sync-adapter.mjs` | Python 适配器源码生成、校验与内容寻址物化 |
-| `adapter/` | Python ACP 适配器源码、搜索策略与测试 |
+| `server/config.ts`、`server/state.ts`、`server/probe.ts` | 配置解析与 `0600` 写入、防静默丢备份的状态存储、适配器版本与目录探测 |
+| `server/materialize.ts`、`server/adapter-source.ts`、`server/sync-adapter.mjs` | Python 适配器源码生成（统一 LF）、校验与内容寻址物化（含旧版本清理） |
+| `adapter/` | Python ACP 适配器源码（`launch.py`、`agy_magpie/{config,catalog,acp,gemini,proxy}.py`）、搜索策略与测试 |
 
 ## 许可
 

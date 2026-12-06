@@ -3,10 +3,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .config import normalize_gateway_url
+
+_T = TypeVar("_T")
+_SETTINGS_PAYLOAD = "settings_invalid_payload"
+_GATEWAY_PAYLOAD = "gateway_invalid_payload"
 
 
 class NoCatalogRedirect(HTTPRedirectHandler):
@@ -105,12 +110,20 @@ class _MagpieEntry:
     thinking_level: str | None
 
 
-def _settings_error(
-    code: str,
-    *,
-    field: str | None = None,
-) -> CatalogError:
-    return CatalogError(code, field=field)
+def _require_type(value: Any, kind: type[_T], field: str, *, code: str = _GATEWAY_PAYLOAD) -> _T:
+    if not isinstance(value, kind):
+        raise CatalogError(code, field=field)
+    return value
+
+
+def _optional_type(value: Any, kind: type[_T], field: str, *, code: str = _GATEWAY_PAYLOAD) -> _T | None:
+    return None if value is None else _require_type(value, kind, field, code=code)
+
+
+def _require_string(value: Any, field: str, *, code: str = _GATEWAY_PAYLOAD) -> str:
+    if not isinstance(value, str) or not value:
+        raise CatalogError(code, field=field)
+    return value
 
 
 def _read_magpie_settings(
@@ -123,31 +136,21 @@ def _read_magpie_settings(
 ]:
     try:
         raw = settings_file.read_text(encoding="utf-8-sig")
-    except OSError as exc:
-        raise _settings_error("settings_unreadable") from None
+    except OSError:
+        raise CatalogError("settings_unreadable") from None
+    except UnicodeError:
+        raise CatalogError("settings_invalid_json") from None
 
     try:
         settings = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeError) as exc:
-        raise _settings_error("settings_invalid_json") from None
-    if not isinstance(settings, dict):
-        raise _settings_error("settings_invalid_payload", field="settings")
+    except (json.JSONDecodeError, UnicodeError):
+        raise CatalogError("settings_invalid_json") from None
+    settings = _require_type(settings, dict, "settings", code=_SETTINGS_PAYLOAD)
 
-    custom_config = settings.get("customModelsConfig")
-    if custom_config is None:
-        custom_models: object = {}
-    elif not isinstance(custom_config, dict):
-        raise _settings_error(
-            "settings_invalid_payload",
-            field="customModelsConfig",
-        )
-    else:
-        custom_models = custom_config.get("customModels", {})
-    if not isinstance(custom_models, dict):
-        raise _settings_error(
-            "settings_invalid_payload",
-            field="customModelsConfig.customModels",
-        )
+    custom_config = _optional_type(settings.get("customModelsConfig"), dict, "customModelsConfig",
+                                   code=_SETTINGS_PAYLOAD)
+    custom_models = _require_type((custom_config or {}).get("customModels", {}), dict,
+                                  "customModelsConfig.customModels", code=_SETTINGS_PAYLOAD)
 
     entries: dict[str, _MagpieEntry] = {}
     base_model_ids: set[str] = set()
@@ -156,34 +159,13 @@ def _read_magpie_settings(
     for alias, value in custom_models.items():
         if not isinstance(alias, str) or not alias.startswith("magpie/"):
             continue
-        if not isinstance(value, dict):
-            raise _settings_error(
-                "settings_invalid_payload",
-                field=f"customModelsConfig.customModels.{alias}",
-            )
-
-        model_id = value.get("modelName")
-        if not isinstance(model_id, str) or not model_id:
-            raise _settings_error(
-                "settings_invalid_payload",
-                field=f"customModelsConfig.customModels.{alias}.modelName",
-            )
-
-        thinking_value = value.get("thinkingLevel")
-        if thinking_value is None:
-            thinking_level = None
-        elif isinstance(thinking_value, str):
-            thinking_level = thinking_value
-        else:
-            raise _settings_error(
-                "settings_invalid_payload",
-                field=f"customModelsConfig.customModels.{alias}.thinkingLevel",
-            )
+        field = f"customModelsConfig.customModels.{alias}"
+        value = _require_type(value, dict, field, code=_SETTINGS_PAYLOAD)
+        model_id = _require_string(value.get("modelName"), f"{field}.modelName", code=_SETTINGS_PAYLOAD)
+        thinking_field = f"{field}.thinkingLevel"
+        thinking_level = _optional_type(value.get("thinkingLevel"), str, thinking_field, code=_SETTINGS_PAYLOAD)
         if thinking_level is not None and not thinking_level.strip():
-            raise _settings_error(
-                "settings_invalid_payload",
-                field=f"customModelsConfig.customModels.{alias}.thinkingLevel",
-            )
+            raise CatalogError(_SETTINGS_PAYLOAD, field=thinking_field)
 
         entries[alias] = _MagpieEntry(model_id, thinking_level)
         if thinking_level is None and alias == f"magpie/{model_id}":
@@ -191,9 +173,7 @@ def _read_magpie_settings(
         if thinking_level is not None:
             fallback_levels.setdefault(model_id, []).append(thinking_level)
 
-    selected_model = settings.get("model")
-    if selected_model is not None and not isinstance(selected_model, str):
-        raise _settings_error("settings_invalid_payload", field="model")
+    selected_model = _optional_type(settings.get("model"), str, "model", code=_SETTINGS_PAYLOAD)
 
     frozen_fallbacks = {
         model_id: _unique_strings(
@@ -206,11 +186,10 @@ def _read_magpie_settings(
 
 
 def _models_endpoint(gateway_url: str) -> str:
-    parts = urlsplit(gateway_url)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
-        raise CatalogError("gateway_invalid_url")
-    path = parts.path.rstrip("/") + "/v1/models"
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    try:
+        return normalize_gateway_url(gateway_url) + "/v1/models"
+    except ValueError:
+        raise CatalogError("gateway_invalid_url") from None
 
 
 def _fetch_models(
@@ -272,17 +251,12 @@ def _fetch_models(
 def _unique_strings(values: Any, *, field: str) -> tuple[str, ...]:
     if values is None:
         return ()
-    if not isinstance(values, list):
-        raise CatalogError("gateway_invalid_payload", field=field)
+    values = _require_type(values, list, field)
 
     seen: set[str] = set()
     result: list[str] = []
     for index, value in enumerate(values):
-        if not isinstance(value, str) or not value:
-            raise CatalogError(
-                "gateway_invalid_payload",
-                field=f"{field}.{index}",
-            )
+        value = _require_string(value, f"{field}.{index}")
         if value not in seen:
             seen.add(value)
             result.append(value)
@@ -294,41 +268,16 @@ def _remote_levels(
     fallback: tuple[str, ...],
 ) -> tuple[str, ...]:
     if "reasoning_levels" in entry:
-        values = entry["reasoning_levels"]
-        if not isinstance(values, list):
-            raise CatalogError(
-                "gateway_invalid_payload",
-                field="reasoning_levels",
-            )
-        return _unique_strings(
-            values,
-            field="reasoning_levels",
-        )
+        values = _require_type(entry["reasoning_levels"], list, "reasoning_levels")
+        return _unique_strings(values, field="reasoning_levels")
     if "supported_reasoning_levels" in entry:
-        values = entry["supported_reasoning_levels"]
-        if values is None or not isinstance(values, list):
-            raise CatalogError(
-                "gateway_invalid_payload",
-                field="supported_reasoning_levels",
-            )
+        values = _require_type(entry["supported_reasoning_levels"], list, "supported_reasoning_levels")
         efforts: list[str] = []
         for index, value in enumerate(values):
-            if not isinstance(value, dict):
-                raise CatalogError(
-                    "gateway_invalid_payload",
-                    field=f"supported_reasoning_levels.{index}",
-                )
-            effort = value.get("effort")
-            if not isinstance(effort, str) or not effort:
-                raise CatalogError(
-                    "gateway_invalid_payload",
-                    field=f"supported_reasoning_levels.{index}.effort",
-                )
-            efforts.append(effort)
-        return _unique_strings(
-            efforts,
-            field="supported_reasoning_levels",
-        )
+            field = f"supported_reasoning_levels.{index}"
+            value = _require_type(value, dict, field)
+            efforts.append(_require_string(value.get("effort"), f"{field}.effort"))
+        return tuple(dict.fromkeys(efforts))
     return fallback
 
 
@@ -344,30 +293,16 @@ def _optional_positive_int(
     return value
 
 
-def _optional_strings(
-    value: Any,
-    *,
-    field: str,
-) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    return _unique_strings(value, field=field)
-
-
 def _model_from_remote(
     entry: dict[str, Any],
     fallback_levels: tuple[str, ...],
 ) -> Model:
-    model_id = entry.get("id")
-    if not isinstance(model_id, str) or not model_id:
-        raise CatalogError("gateway_invalid_payload", field="id")
+    model_id = _require_string(entry.get("id"), "id")
 
     display_name = entry.get("display_name")
     if display_name is None or display_name == "":
         display_name = entry.get("name")
-    if display_name is not None and not isinstance(display_name, str):
-        raise CatalogError("gateway_invalid_payload", field="display_name")
-    name = display_name or model_id
+    name = _optional_type(display_name, str, "display_name") or model_id
 
     context_window = _optional_positive_int(entry, "context_window")
     if context_window is None:
@@ -375,35 +310,21 @@ def _model_from_remote(
     if context_window is None:
         context_window = _optional_positive_int(entry, "max_input_tokens")
 
-    tool_call = entry.get("tool_call")
-    if tool_call is not None and not isinstance(tool_call, bool):
-        raise CatalogError("gateway_invalid_payload", field="tool_call")
-    supported_parameters = _optional_strings(
+    tool_call = _optional_type(entry.get("tool_call"), bool, "tool_call")
+    supported_parameters = _unique_strings(
         entry.get("supported_parameters"),
         field="supported_parameters",
     )
-    if isinstance(tool_call, bool):
+    if tool_call is not None:
         supports_tools = tool_call
     elif "supported_parameters" in entry:
         supports_tools = "tools" in supported_parameters
     else:
         supports_tools = None
 
-    modalities = entry.get("modalities")
-    if modalities is None:
-        input_modalities: tuple[str, ...] = ()
-        output_modalities: tuple[str, ...] = ()
-    elif not isinstance(modalities, dict):
-        raise CatalogError("gateway_invalid_payload", field="modalities")
-    else:
-        input_modalities = _optional_strings(
-            modalities.get("input"),
-            field="modalities.input",
-        )
-        output_modalities = _optional_strings(
-            modalities.get("output"),
-            field="modalities.output",
-        )
+    modalities = _optional_type(entry.get("modalities"), dict, "modalities") or {}
+    input_modalities = _unique_strings(modalities.get("input"), field="modalities.input")
+    output_modalities = _unique_strings(modalities.get("output"), field="modalities.output")
 
     return Model(
         id=model_id,
@@ -436,9 +357,7 @@ def load_catalog(
 
     remote_by_id: dict[str, dict[str, Any]] = {}
     for entry in remote_entries:
-        model_id = entry.get("id")
-        if not isinstance(model_id, str) or not model_id:
-            raise CatalogError("gateway_invalid_payload", field="id")
+        model_id = _require_string(entry.get("id"), "id")
         if model_id in remote_by_id:
             raise CatalogError(
                 "gateway_invalid_payload",

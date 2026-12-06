@@ -1,5 +1,3 @@
-import type { AgyMagpieSettings } from "../shared/settings";
-
 const STARTUP_RETRY_MS = [1_000, 3_000, 10_000] as const;
 
 function unrefTimer(timer: unknown): void {
@@ -12,8 +10,26 @@ function unrefTimer(timer: unknown): void {
 }
 
 export interface WatcherOptions {
-  runTick: (forceRefresh: boolean) => Promise<{ ran: boolean; refreshed: boolean; error: string | null }>;
+  runTick: (forceRefresh: boolean) => Promise<{
+    ran: boolean;
+    refreshed: boolean;
+    error: string | null;
+    suspend?: boolean;
+  }>;
   onError?: (error: unknown) => void;
+}
+
+export interface WatcherPolicy {
+  managed: boolean;
+  externallyOverridden: boolean;
+  autoRefreshEnabled: boolean;
+  refreshIntervalSeconds: number;
+}
+
+export interface WatcherSyncOptions {
+  immediate?: boolean;
+  forceRefresh?: boolean;
+  syncOnceWhenDisabled?: boolean;
 }
 
 /**
@@ -23,7 +39,8 @@ export interface WatcherOptions {
 export class CatalogWatcher {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
-  private enabled = false;
+  private eligible = false;
+  private periodic = false;
   private intervalMs = 60_000;
   private generation = 0;
   private consecutiveFailures = 0;
@@ -31,37 +48,40 @@ export class CatalogWatcher {
 
   constructor(private readonly options: WatcherOptions) {}
 
-  configure(settings: Pick<AgyMagpieSettings, "autoRefreshEnabled" | "refreshIntervalSeconds">, options: { immediate?: boolean; forceRefresh?: boolean } = {}): void {
+  sync(policy: WatcherPolicy, options: WatcherSyncOptions = {}): void {
     if (this.stopped) return;
-    this.enabled = settings.autoRefreshEnabled;
-    this.intervalMs = Math.max(15, settings.refreshIntervalSeconds) * 1000;
-    this.generation += 1;
-    this.consecutiveFailures = 0;
-    this.clearTimer();
+    this.eligible = policy.managed && !policy.externallyOverridden;
+    this.periodic = this.eligible && policy.autoRefreshEnabled;
+    this.intervalMs = Math.max(15, policy.refreshIntervalSeconds) * 1000;
+    this.resetSchedule();
 
-    if (!this.enabled) return;
-    if (options.immediate) {
+    if (!this.eligible) return;
+    if (this.periodic ? options.immediate : options.syncOnceWhenDisabled) {
       this.trigger(this.generation, Boolean(options.forceRefresh));
-    } else {
+    } else if (this.periodic) {
       this.schedule(this.generation, this.intervalMs);
     }
   }
 
   /** Nudges an out-of-band check (e.g. right after settings change while already managed). */
   nudge(forceRefresh = false): void {
-    if (this.stopped) return;
-    this.generation += 1;
-    this.consecutiveFailures = 0;
-    this.clearTimer();
+    if (this.stopped || !this.eligible) return;
+    this.resetSchedule();
     this.trigger(this.generation, forceRefresh);
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
-    this.enabled = false;
-    this.generation += 1;
-    this.clearTimer();
+    this.eligible = false;
+    this.periodic = false;
+    this.resetSchedule();
     await this.inFlight;
+  }
+
+  private resetSchedule(): void {
+    this.generation += 1;
+    this.consecutiveFailures = 0;
+    this.clearTimer();
   }
 
   private clearTimer(): void {
@@ -72,7 +92,7 @@ export class CatalogWatcher {
   }
 
   private schedule(generation: number, delayMs: number): void {
-    if (this.stopped || !this.enabled || generation !== this.generation) return;
+    if (this.stopped || !this.periodic || generation !== this.generation) return;
     this.clearTimer();
     const timer = setTimeout(() => {
       this.timer = undefined;
@@ -88,13 +108,23 @@ export class CatalogWatcher {
       let failed = false;
       try {
         const result = await this.options.runTick(forceRefresh);
-        if (result.error) failed = true;
+        if (result.suspend && generation === this.generation) {
+          this.eligible = false;
+          this.periodic = false;
+          this.resetSchedule();
+          return;
+        }
+        failed = result.error !== null;
       } catch (error) {
         failed = true;
-        this.options.onError?.(error);
+        try {
+          this.options.onError?.(error);
+        } catch {
+          // A failing error reporter should not interrupt retries.
+        }
       }
 
-      if (this.stopped || !this.enabled || generation !== this.generation) return;
+      if (this.stopped || !this.periodic || generation !== this.generation) return;
       if (failed) {
         const retryDelay = STARTUP_RETRY_MS[this.consecutiveFailures] ?? this.intervalMs;
         this.consecutiveFailures += 1;

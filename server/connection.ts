@@ -29,30 +29,40 @@ async function readDaemonLock(lockPath: string): Promise<DaemonInstance> {
 /** Only the daemon in this Paseo home may receive its local credential. */
 export function localConnectionTarget(listen: string): string {
   if (localWindowsPipePath(listen)) return listen;
-  if (listen.startsWith("unix:///")) return listen;
-  if (listen.startsWith("/")) return `unix://${listen}`;
-  const url = new URL(`http://${listen.replace(/^tcp:\/\//, "")}`);
-  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash || !url.port) {
+  const socketPath = listen.startsWith("unix://") ? listen.slice("unix://".length) : listen;
+  if (socketPath.startsWith("/") && socketPath.length > 1 && !socketPath.includes("\0")) {
+    return `unix://${socketPath}`;
+  }
+
+  const match = /^(?:tcp:\/\/)?(\[[^\]\s]+\]|[^:/?#@\s\\]+):(\d+)\/?$/.exec(listen);
+  const port = Number(match?.[2]);
+  if (match?.[0] !== listen || !Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new Error("本机 Paseo 监听地址无效");
   }
-  if (!LOCAL_HOSTS.has(url.hostname)) {
+  const { hostname } = new URL(`http://${match[1]}`);
+  if (!LOCAL_HOSTS.has(hostname)) {
     throw new Error("后台同步仅允许连接本机 Paseo 服务");
   }
-  const host = url.hostname === "0.0.0.0" ? "127.0.0.1" : url.hostname === "[::]" ? "[::1]" : url.hostname;
-  return `${host}:${url.port}`;
+  const host = hostname === "0.0.0.0" ? "127.0.0.1" : hostname === "[::]" ? "[::1]" : hostname;
+  return `${host}:${port}`;
 }
 
 /** Short-lived local SDK connection used by background refresh and settings sync. */
 export async function withLocalPaseo<T>(home: string, work: (paseo: PaseoApi) => Promise<T>): Promise<T> {
   let client: ReturnType<typeof createHostClient> | undefined;
+  // Log the failing phase rather than SDK errors that may contain connection data.
+  let reason = "无法读取或解析 daemon 锁文件";
   try {
     const lockPath = join(home, "paseo.pid");
     const instance = await readDaemonLock(lockPath);
+    reason = "daemon 监听地址无效或不在本机";
     const target = localConnectionTarget(instance.listen);
+    reason = "无法读取或验证本机凭据";
     const credential = (await readFile(join(home, "local-credential"), "utf8")).trim();
     if (!CREDENTIAL_PATTERN.test(credential)) throw new Error("invalid credential");
     const windowsPipePath = localWindowsPipePath(target);
 
+    reason = "SDK 无法连接 daemon";
     client = createHostClient(target, {
       clientId: `agy-magpie-${randomUUID()}`,
       clientType: "cli",
@@ -66,6 +76,7 @@ export async function withLocalPaseo<T>(home: string, work: (paseo: PaseoApi) =>
     });
     await client.connect();
 
+    reason = "无法验证 daemon 实例或实例已变更";
     const current = await readDaemonLock(lockPath);
     if (
       current.pid !== instance.pid ||
@@ -77,6 +88,7 @@ export async function withLocalPaseo<T>(home: string, work: (paseo: PaseoApi) =>
       throw new Error("daemon instance changed");
     }
   } catch {
+    console.warn("[agy-magpie] local Paseo connection failed:", reason);
     await client?.close().catch(() => undefined);
     throw new Error(CONNECTION_FAILED_ERROR);
   }

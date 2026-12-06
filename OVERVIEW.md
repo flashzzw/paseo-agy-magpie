@@ -19,7 +19,7 @@ When background auto-refresh is enabled, the plugin periodically probes the adap
 - A Magpie gateway key stored in a local file; the plugin stores only the file path.
 - An AGY `magpie-settings.json` listing the models to expose.
 
-In **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl` and adjust optional paths (`keyFile`, `settingsFile`, `agyBinary`, `pythonBinary`, `profileDir`, `appDataDir`), timeouts, and auto-refresh interval. Empty path values fall back to Linux and Windows defaults. Choose **Apply** to take over the built-in Antigravity command, or **Restore** at any time to return to the backed-up command or Paseo's built-in default.
+In **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl` and adjust optional paths (`keyFile`, `settingsFile`, `agyBinary`, `pythonBinary`, `profileDir`, `appDataDir`), timeouts, and auto-refresh interval. Empty path values show and fall back to the resolved host platform defaults. Use **Test connection** to run a four-step preflight check against your draft or saved configuration without changing `adapter.json`, apply management when ready, or restore the backed-up command, built-in default, or abandon management at any time. Command Center shortcuts are also available to open settings or refresh the model catalog.
 
 ## Capabilities and data access
 

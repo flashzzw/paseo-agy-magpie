@@ -3,7 +3,6 @@
 import argparse
 import json
 import logging
-import math
 import os
 import secrets
 import signal
@@ -11,82 +10,38 @@ import subprocess
 import sys
 import threading
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from agy_magpie.acp import Relay, SessionOptions, load_search_mcp, stop_child
 from agy_magpie.catalog import load_catalog
+from agy_magpie.config import Config as Config
 from agy_magpie.proxy import Gateway
 
 LOG = logging.getLogger('agy-magpie')
 
 
-@dataclass(frozen=True)
-class Config:
-    gateway_url: str
-    key_file: Path
-    settings_file: Path
-    agy_binary: str
-    profile_dir: Path | None
-    app_data_dir: str
-    timeout: float
-    heartbeat: float
-
-    @classmethod
-    def load(cls, file):
-        try:
-            options = json.loads(file.read_text(encoding='utf-8-sig'))
-        except (OSError, ValueError):
-            raise ValueError('cannot read adapter configuration') from None
-        if not isinstance(options, dict):
-            raise ValueError('adapter configuration must be a JSON object')
-
-        def path(key, required=True):
-            value = options.get(key)
-            if value is None and not required:
-                return None
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f'{key} must be a path')
-            return file.parent / Path(value).expanduser()
-
-        def seconds(key, default):
-            value = options.get(key, default)
-            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
-                raise ValueError(f'{key} must be positive and finite')
-            return value
-
-        gateway = options.get('gatewayUrl')
-        if not isinstance(gateway, str):
-            raise ValueError('gatewayUrl must be an HTTP(S) base URL')
-        try:
-            parsed = urlsplit(gateway)
-            port = parsed.port
-        except ValueError:
-            raise ValueError('gatewayUrl has an invalid hostname or port') from None
-        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
-                or parsed.query or parsed.fragment or port == 0):
-            raise ValueError('gatewayUrl must be an HTTP(S) base URL without credentials, query or fragment')
-        app_data = options.get('appDataDir', 'antigravity-acp')
-        if not isinstance(app_data, str) or app_data in ('', '.', '..') or '/' in app_data or '\\' in app_data:
-            raise ValueError('appDataDir must be one directory name')
-        return cls(gateway, path('keyFile'), path('settingsFile'), str(path('agyBinary')),
-                   path('profileDir', required=False), app_data, seconds('upstreamTimeoutSeconds', 300),
-                   seconds('heartbeatSeconds', 10))
-
-    def read_token(self):
-        try:
-            token = self.key_file.read_text(encoding='utf-8-sig').strip()
-        except (OSError, UnicodeError):
-            raise ValueError('cannot read the Magpie gateway key file') from None
-        if not token or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token):
-            raise ValueError('the Magpie gateway key file must contain one printable token')
-        return token
+def _default_mcp_root():
+    if sys.platform == 'win32':
+        user_profile = os.environ.get('USERPROFILE')
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        gemini = Path(user_profile) / '.gemini' if user_profile else None
+        agy = Path(local_app_data) / 'agy' if local_app_data else None
+        if gemini is not None and (gemini / 'config' / 'mcp_config.json').is_file():
+            return gemini
+        if agy is not None and (agy / 'config' / 'mcp_config.json').is_file():
+            return agy
+        if gemini is not None and gemini.is_dir():
+            return gemini
+        if agy is not None and agy.is_dir():
+            return agy
+        if gemini is not None:
+            return gemini
+    return Path.home() / '.gemini'
 
 
 def serve(config, token, catalog, flags):
     options = SessionOptions(catalog)
-    custom_root = config.profile_dir or Path.home() / '.gemini'
+    custom_root = config.profile_dir or _default_mcp_root()
     search_mcp = load_search_mcp(custom_root / 'config' / 'mcp_config.json')
     local_token = secrets.token_urlsafe(32)
     with Gateway(config.gateway_url, token, local_token, options.level_for,
@@ -128,8 +83,10 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    with suppress(AttributeError, OSError, ValueError):
+        sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
     args = parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format='[agy-magpie] %(message)s', stream=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format='[agy-magpie] %(message)s', stream=sys.stderr, force=True)
     try:
         config = Config.load(args.config.resolve())
         if args.version:

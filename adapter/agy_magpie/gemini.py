@@ -1,6 +1,7 @@
 """Gemini request normalization from the existing WSL Magpie adapter."""
 
 import json
+from itertools import groupby
 from urllib.parse import unquote, urlsplit
 
 DEFAULT = 'default'
@@ -22,6 +23,16 @@ COMPACT_SYSTEM_MARKERS = (
 
 def _is_function_response_part(part):
     return isinstance(part, dict) and ('functionResponse' in part or 'function_response' in part)
+
+
+def _mergeable_role(turn):
+    # Keep function responses in their own turns and preserve extension fields.
+    if isinstance(turn, dict) and turn.keys() == {'role', 'parts'}:
+        role, parts = turn['role'], turn['parts']
+        if role in ('user', 'model') and isinstance(parts, list) and parts:
+            if not any(_is_function_response_part(part) for part in parts):
+                return role
+    return None
 
 
 def _system_instruction_text(request):
@@ -48,7 +59,8 @@ def sanitize_gemini_contents(request):
     applies the same normalization as its translation path:
     1. Move functionResponse parts emitted under role='model' (agy #650) to role='user'.
     2. Split user turns mixing functionResponse with text/media (#1533 / #8446).
-    3. Append a trailing user turn when contents still ends with role='model' (#7702).
+    3. Merge adjacent compatible turns of the same role.
+    4. Append a trailing user turn when contents still ends with role='model' (#7702).
     Returns True only when request['contents'] was modified.
     """
     contents = request.get('contents')
@@ -93,14 +105,27 @@ def sanitize_gemini_contents(request):
 
         normalized.append(turn)
 
-    last = normalized[-1]
+    merged = []
+    for role, turns in groupby(normalized, _mergeable_role):
+        if role is None:
+            merged.extend(turns)
+            continue
+        first = next(turns)
+        extra_parts = [part for turn in turns for part in turn['parts']]
+        if extra_parts:
+            changed = True
+            merged.append({'role': role, 'parts': [*first['parts'], *extra_parts]})
+        else:
+            merged.append(first)
+
+    last = merged[-1]
     if isinstance(last, dict) and last.get('role') == 'model':
         changed = True
         ask = COMPACT_LAST_TEXT if _is_compacting_system(request) else CONTINUE_TEXT
-        normalized.append({'role': 'user', 'parts': [{'text': ask}]})
+        merged.append({'role': 'user', 'parts': [{'text': ask}]})
 
     if changed:
-        request['contents'] = normalized
+        request['contents'] = merged
     return changed
 
 
@@ -131,9 +156,15 @@ def rewrite_gemini_request(path, body, level_for):
                         changed = True
         elif level is not None:
             generation_key = 'generationConfig' if 'generationConfig' in request or 'generation_config' not in request else 'generation_config'
-            generation = request.setdefault(generation_key, {})
+            generation = request.get(generation_key)
+            if not isinstance(generation, dict):
+                generation = {}
+                request[generation_key] = generation
             thinking_key = 'thinkingConfig' if 'thinkingConfig' in generation or 'thinking_config' not in generation else 'thinking_config'
-            thinking = generation.setdefault(thinking_key, {})
+            thinking = generation.get(thinking_key)
+            if not isinstance(thinking, dict):
+                thinking = {}
+                generation[thinking_key] = thinking
             for field in ('thinkingBudget', 'thinking_budget', 'thinking_level'):
                 thinking.pop(field, None)
             thinking['thinkingLevel'] = level.upper()

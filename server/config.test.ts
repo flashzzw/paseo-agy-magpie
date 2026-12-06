@@ -1,80 +1,103 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { settingsSchema } from "../shared/settings";
-import { resolveAdapterConfig, writeAdapterConfig } from "./config";
-import { sanitizeErrorMessage } from "./probe";
+import { validateAppDataDir, validateGatewayUrl } from "../shared/validation";
+import { describeDefaultPaths, describeResolvedPaths, resolveAdapterConfig, writeAdapterConfig } from "./config";
+import { sanitizeErrorMessage } from "./error-utils";
 
-const tempDirs: string[] = [];
-
-function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agy-magpie-config-test-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
+let directory: string | undefined;
 afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    rmSync(dir, { recursive: true, force: true });
+  if (directory) rmSync(directory, { recursive: true, force: true });
+  directory = undefined;
+});
+
+const validSettings = settingsSchema.parse({ gatewayUrl: "https://gateway.test:8790/models///" });
+
+describe("gateway and app data validation", () => {
+  it.each([
+    ["", "gateway_empty"],
+    ["ftp://gateway.test", "gateway_scheme"],
+    ["https://gateway.test:0/api", "gateway_host_or_port"],
+    ["https://gateway.test:65536", "gateway_host_or_port"],
+    ["https://gateway.test/api\\bad", "gateway_host_or_port"],
+    ["https://user:password@gateway.test", "gateway_credentials"],
+    ["https://gateway.test?", "gateway_query_or_fragment"],
+    ["https://gateway.test/api#fragment", "gateway_query_or_fragment"],
+  ])("rejects %s with the same diagnostic used by the server", (gatewayUrl, code) => {
+    const result = validateGatewayUrl(gatewayUrl);
+    expect(result).toMatchObject({ ok: false, code });
+    if (result.ok) throw new Error("Expected invalid gateway");
+    expect(() => resolveAdapterConfig({ ...validSettings, gatewayUrl })).toThrow(result.message);
+  });
+
+  it("keeps the base path and removes trailing slashes", () => {
+    expect(validateGatewayUrl(" HTTPS://[::1]:8790/api/v1///  ")).toEqual({ ok: true, value: "https://[::1]:8790/api/v1" });
+    expect(resolveAdapterConfig(validSettings).gatewayUrl).toBe("https://gateway.test:8790/models");
+  });
+
+  it.each(["../escape", "nested\\path", ".", ".."])("rejects appDataDir %s", (appDataDir) => {
+    const result = validateAppDataDir(appDataDir);
+    expect(result).toMatchObject({ ok: false, code: "app_data_dir_invalid" });
+    if (result.ok) throw new Error("Expected invalid appDataDir");
+    expect(() => resolveAdapterConfig({ ...validSettings, appDataDir })).toThrow(result.message);
+  });
+
+  it("defaults a blank directory and keeps custom names", () => {
+    expect(validateAppDataDir("  ")).toEqual({ ok: true, value: "antigravity-acp" });
+    expect(resolveAdapterConfig({ ...validSettings, appDataDir: " other-profile " }).appDataDir).toBe("other-profile");
+  });
+});
+
+it("describes expanded paths and platform defaults with an empty gateway", () => {
+  const resolved = describeResolvedPaths(settingsSchema.parse({ keyFile: "~/gateway.key", pythonBinary: " custom-python " }));
+  expect(resolved).toMatchObject({
+    platform: process.platform,
+    keyFile: join(homedir(), "gateway.key"),
+    pythonBinary: "custom-python",
+    settingsFile: join(homedir(), ".gemini", "antigravity-cli", "magpie-settings.json"),
+  });
+  const defaults = describeDefaultPaths();
+  expect(defaults).toEqual(describeResolvedPaths(settingsSchema.parse({})));
+  expect(defaults.keyFile).toBe(join(homedir(), ".config", "paseo", "agy-magpie.key"));
+  if (process.platform === "win32") {
+    expect(defaults.pythonBinary).toBe("python.exe");
+    expect(defaults.agyBinary).toBe(join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "agy", "bin", "agy.exe"));
+    expect(defaults.profileDir).toBe("");
+  } else {
+    expect(defaults.pythonBinary).toBe("/usr/bin/python3");
+    expect(defaults.agyBinary).toBe(join(homedir(), ".local", "bin", "agy"));
+    expect(defaults.profileDir).toBe(join(homedir(), ".local", "share", "paseo", "antigravity-acp", "profile"));
   }
 });
 
-describe("resolveAdapterConfig", () => {
-  it("rejects empty, non-http, or credential-bearing gatewayUrl", () => {
-    const base = settingsSchema.parse({});
-    expect(() => resolveAdapterConfig(base)).toThrow("gatewayUrl is not configured");
-    expect(() => resolveAdapterConfig({ ...base, gatewayUrl: "ftp://example.com" })).toThrow("http or https");
-    expect(() => resolveAdapterConfig({ ...base, gatewayUrl: "http://user:pass@localhost:8790" })).toThrow("credentials");
-    expect(() => resolveAdapterConfig({ ...base, gatewayUrl: "http://localhost:8790?x=1" })).toThrow("query or fragment");
+it("writes the adapter's field names with 0600 permissions and cleans up failed renames", () => {
+  directory = mkdtempSync(join(tmpdir(), "agy-magpie-config-"));
+  const target = join(directory, "adapter.json");
+  const config = resolveAdapterConfig({ ...validSettings, upstreamTimeoutSeconds: 42, heartbeatSeconds: 0.5 });
+
+  writeAdapterConfig(target, config);
+  expect(JSON.parse(readFileSync(target, "utf8"))).toMatchObject({
+    gatewayUrl: "https://gateway.test:8790/models",
+    upstreamTimeoutSeconds: 42,
+    heartbeatSeconds: 0.5,
   });
+  expect(JSON.parse(readFileSync(target, "utf8"))).not.toHaveProperty("pythonBinary");
+  if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
 
-  it("normalizes trailing slashes and rejects path traversal in appDataDir", () => {
-    const base = settingsSchema.parse({ gatewayUrl: "http://127.0.0.1:8790///" });
-    const resolved = resolveAdapterConfig(base);
-    expect(resolved.gatewayUrl).toBe("http://127.0.0.1:8790");
-    expect(resolved.appDataDir).toBe("antigravity-acp");
-
-    expect(() =>
-      resolveAdapterConfig({ ...base, appDataDir: "../escape" }),
-    ).toThrow("one directory name");
-  });
-
-  it("writes adapter.json atomically with 0600 permissions", () => {
-    const dir = makeTempDir();
-    const target = join(dir, "plugin-data", "adapter.json");
-    const resolved = resolveAdapterConfig(
-      settingsSchema.parse({
-        gatewayUrl: "http://127.0.0.1:8790",
-        keyFile: "/tmp/fake-key.key",
-        settingsFile: "/tmp/fake-settings.json",
-        agyBinary: "/tmp/fake-agy",
-        pythonBinary: "/usr/bin/python3",
-        profileDir: "/tmp/fake-profile",
-      }),
-    );
-
-    writeAdapterConfig(target, resolved);
-    const written = JSON.parse(readFileSync(target, "utf8")) as Record<string, unknown>;
-    expect(written.gatewayUrl).toBe("http://127.0.0.1:8790");
-    expect(written.keyFile).toBe("/tmp/fake-key.key");
-    expect(written.upstreamTimeoutSeconds).toBe(300);
-    expect(written.heartbeatSeconds).toBe(10);
-    if (process.platform !== "win32") {
-      expect(statSync(target).mode & 0o777).toBe(0o600);
-    }
-  });
+  rmSync(target);
+  mkdirSync(target);
+  expect(() => writeAdapterConfig(target, config)).toThrow();
+  expect(readdirSync(directory)).toEqual(["adapter.json"]);
 });
 
-describe("sanitizeErrorMessage", () => {
-  it("redacts bearer tokens and api keys and keeps only the last meaningful line", () => {
-    const err = Object.assign(new Error("command failed"), {
-      stderr: "line one\nAuthorization: Bearer super-secret-jwt-12345 api_key=sk-abcdefghijklmnop",
-    });
-    const message = sanitizeErrorMessage(err);
-    expect(message).not.toContain("super-secret-jwt-12345");
-    expect(message).not.toContain("sk-abcdefghijklmnop");
-    expect(message).toContain("[REDACTED]");
+it("prefers the last stderr line and redacts bearer headers, secret fields and standalone keys", () => {
+  const error = Object.assign(new Error("command failed"), {
+    stderr: "first line\nAuthorization: Bearer super-secret-jwt api_key='fake key' token=example secret=example sk-abcdefghijklmnop\n\n",
   });
+  expect(sanitizeErrorMessage(error)).toBe("Authorization: [REDACTED] api_key=[REDACTED] token=[REDACTED] secret=[REDACTED] [REDACTED]");
+  expect(sanitizeErrorMessage(" Bearer a.bc-def\n")).toBe("Bearer [REDACTED]");
+  expect(sanitizeErrorMessage({})).toBe("操作失败");
+  expect(sanitizeErrorMessage("a".repeat(300))).toBe(`${"a".repeat(240)}…`);
 });

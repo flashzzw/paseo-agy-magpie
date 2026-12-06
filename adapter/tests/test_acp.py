@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from agy_magpie.acp import MAGPIE_SEARCH, SESSION_OPEN_METHODS, THINKING_ID, Relay, SessionOptions, load_search_mcp
 
@@ -88,3 +89,69 @@ class AcpTests(unittest.TestCase):
         relay.forward_input()
         self.assertEqual(sink.getvalue(), message)
         self.assertTrue(sink.was_closed)
+
+    def test_run_skips_blank_and_non_protocol_lines_and_keeps_relaying(self):
+        messages = [{'jsonrpc': '2.0', 'id': 1, 'result': {}},
+                    {'jsonrpc': '2.0', 'id': 2, 'result': {'ok': True}}]
+        output = [json.dumps(messages[0]), '  ', 'agy startup banner', '[]', json.dumps(messages[1])]
+        child = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO('\n'.join(output)), wait=Mock(return_value=7))
+        target = io.StringIO()
+        with self.assertLogs('agy_magpie.acp', level='WARNING') as logs:
+            self.assertEqual(Relay(child, session_options(), source=[], target=target).run(), 7)
+        self.assertEqual([json.loads(line) for line in target.getvalue().splitlines()], messages)
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn('agy startup banner', '\n'.join(logs.output))
+
+    def test_current_mode_update_is_reflected_in_thinking_response(self):
+        target = io.StringIO()
+        relay = Relay(None, session_options(), source=[], target=target)
+        mode = {'category': 'mode', 'id': 'mode', 'currentValue': 'default'}
+        relay.decorate({'result': {'configOptions': [*agent_options(NEON), mode]}})
+        relay.decorate({'params': {'update': {'sessionUpdate': 'current_mode_update', 'currentModeId': 'review'}}})
+
+        relay.set_thinking({'id': 1}, 'low')
+
+        response = json.loads(target.getvalue())
+        self.assertEqual(response['result']['configOptions'][1], dict(mode, currentValue='review'))
+
+    def test_forward_input_logs_malformed_json_and_passes_it_through(self):
+        stdin = Mock()
+        lines = ['invalid JSON\n', '{"method":"session/cancel"}\n']
+        with self.assertLogs('agy_magpie.acp', level='WARNING') as logs:
+            Relay(SimpleNamespace(stdin=stdin), session_options(), source=lines).forward_input()
+        self.assertEqual([call.args[0] for call in stdin.write.call_args_list], lines)
+        self.assertIn('invalid JSON', logs.output[0])
+        stdin.close.assert_called_once_with()
+
+    def test_forward_input_distinguishes_broken_pipe_from_write_failure(self):
+        for error in (BrokenPipeError(), OSError('write failure')):
+            with self.subTest(error=error):
+                stdin = Mock()
+                stdin.write.side_effect = error
+                logs = (self.assertNoLogs('agy_magpie.acp', level='WARNING') if isinstance(error, BrokenPipeError)
+                        else self.assertLogs('agy_magpie.acp', level='WARNING'))
+                with logs:
+                    Relay(SimpleNamespace(stdin=stdin), session_options(), source=['{}\n']).forward_input()
+                stdin.close.assert_called_once_with()
+
+    def test_search_mcp_missing_or_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mcp_config.json'
+            self.assertIsNone(load_search_mcp(path))
+            for server in ({'disabled': True}, {'enabled': False}):
+                with self.subTest(server=server):
+                    path.write_text(json.dumps({'mcpServers': {MAGPIE_SEARCH: server}}), encoding='utf-8')
+                    self.assertIsNone(load_search_mcp(path))
+
+    def test_search_mcp_rejects_invalid_stdio_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mcp_config.json'
+            for payload in ([], {'mcpServers': []}):
+                path.write_text(json.dumps(payload), encoding='utf-8')
+                with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'server map'):
+                    load_search_mcp(path)
+            for server in ([], {'command': ' '}, {'command': 'magpie', 'args': [42]},
+                           {'command': 'magpie', 'env': {'FLAG': True}}):
+                path.write_text(json.dumps({'mcpServers': {MAGPIE_SEARCH: server}}), encoding='utf-8')
+                with self.subTest(server=server), self.assertRaisesRegex(ValueError, 'stdio MCP server'):
+                    load_search_mcp(path)

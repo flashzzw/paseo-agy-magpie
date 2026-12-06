@@ -1,24 +1,23 @@
 import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { resolve } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { CatalogSummary } from "../shared/rpc";
 import type { AdapterConfig } from "./config";
+import { sanitizeErrorMessage } from "./error-utils";
 
 const VERSION_TIMEOUT_MS = 15_000;
 const CATALOG_TIMEOUT_MS = 30_000;
-const MAX_CATALOG_BYTES = 2 * 1024 * 1024;
-const MAX_ERROR_LENGTH = 240;
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_KEY_FILE_BYTES = 64 * 1024;
 
 const rawCatalogSchema = z.object({
-  models: z
-    .array(
-      z.object({
-        id: z.string().min(1),
-        name: z.string().optional(),
-        levels: z.array(z.string()).optional(),
-      }),
-    )
-    .min(1),
+  models: z.array(z.object({
+    id: z.string().min(1),
+    name: z.string().min(1).optional(),
+    levels: z.array(z.string()).optional(),
+  })).min(1),
   default_model: z.string().min(1),
   default_level: z.string().min(1),
 });
@@ -33,52 +32,69 @@ export interface AdapterProbe {
   readCatalog(config: AdapterConfig, launcher: string, configPath: string, signal?: AbortSignal): Promise<CatalogProbeResult>;
 }
 
-/** Strips potential bearer/key tokens and prefers the last meaningful stderr line. */
-export function sanitizeErrorMessage(error: unknown, fallback = "操作失败"): string {
-  const lastLine = (text: string): string | undefined => {
-    const lines = text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    return lines[lines.length - 1];
-  };
-
-  let picked: string | undefined;
-  if (error instanceof Error) {
-    const withStderr = error as Error & { stderr?: unknown };
-    if (typeof withStderr.stderr === "string") {
-      picked = lastLine(withStderr.stderr);
+export function checkAdapterFiles(config: Pick<AdapterConfig, "keyFile" | "settingsFile">, baseDir?: string): void {
+  for (const field of ["keyFile", "settingsFile"] as const) {
+    let keyError: string | undefined;
+    try {
+      const filePath = baseDir ? resolve(baseDir, config[field]) : config[field];
+      const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+      const fd = openSync(filePath, openFlags);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new Error("需要普通文件");
+        if (field === "keyFile") {
+          if (stat.size > MAX_KEY_FILE_BYTES) {
+            keyError = "keyFile 文件过大，请检查路径是否正确";
+          } else {
+            const buffer = Buffer.alloc(stat.size);
+            const bytesRead = stat.size === 0 ? 0 : readSync(fd, buffer, 0, buffer.length, null);
+            if (buffer.toString("utf8", 0, bytesRead).trim().length === 0) keyError = "keyFile 文件内容为空";
+          }
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      throw new Error(`${field} 文件不存在或无法读取`);
     }
-    if (!picked) {
-      picked = lastLine(error.message);
-    }
-  } else if (typeof error === "string") {
-    picked = lastLine(error);
+    if (keyError) throw new Error(keyError);
   }
+}
 
-  const message = picked ?? fallback;
-  const redacted = message
-    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/((?:api[_-]?key|token|authorization|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
-  return redacted.length > MAX_ERROR_LENGTH ? `${redacted.slice(0, MAX_ERROR_LENGTH)}…` : redacted;
+function parseCatalogJson(text: string): z.output<typeof rawCatalogSchema> | undefined {
+  try {
+    const parsed = rawCatalogSchema.safeParse(JSON.parse(text));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function catalogJson(stdout: string): z.output<typeof rawCatalogSchema> | undefined {
+  const whole = parseCatalogJson(stdout);
+  if (whole) return whole;
+  for (const line of stdout.split(/\r?\n/).reverse()) {
+    if (!line.trimStart().startsWith("{")) continue;
+    const parsed = parseCatalogJson(line);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+function firstNonblankLine(text: string): string | undefined {
+  return text.trim().split(/\r?\n/, 1)[0]?.trim() || undefined;
 }
 
 export function createAdapterProbe(): AdapterProbe {
   return {
     async checkVersion(config, launcher, configPath, signal) {
       try {
-        const result = await execCommand(
+        const { stdout, stderr } = await execCommand(
           config.pythonBinary,
           [launcher, "--config", configPath, "--version"],
           { timeout: VERSION_TIMEOUT_MS, maxBuffer: 65_536, signal },
         );
-        const exitCode = (result as { exitCode?: number }).exitCode;
-        if (typeof exitCode === "number" && exitCode !== 0) {
-          const detail = result.stderr.trim() || `exit code ${exitCode}`;
-          throw new Error(detail);
-        }
-        return result.stdout.trim().split(/\r?\n/)[0]?.trim() || "ok";
+        return sanitizeErrorMessage(firstNonblankLine(stdout) ?? firstNonblankLine(stderr) ?? "ok");
       } catch (error) {
         throw new Error(`AGY 启动检查失败：${sanitizeErrorMessage(error, "无法执行 python 或 agy")}`);
       }
@@ -87,38 +103,31 @@ export function createAdapterProbe(): AdapterProbe {
     async readCatalog(config, launcher, configPath, signal) {
       let stdout: string;
       try {
-        const result = await execCommand(
+        ({ stdout } = await execCommand(
           config.pythonBinary,
           [launcher, "--config", configPath, "--catalog-json"],
           { timeout: CATALOG_TIMEOUT_MS, maxBuffer: MAX_CATALOG_BYTES, signal },
-        );
-        const exitCode = (result as { exitCode?: number }).exitCode;
-        if (typeof exitCode === "number" && exitCode !== 0) {
-          const detail = result.stderr.trim() || `exit code ${exitCode}`;
-          throw new Error(detail);
-        }
-        stdout = result.stdout.trim();
+        ));
       } catch (error) {
         throw new Error(`读取 Magpie 模型目录失败：${sanitizeErrorMessage(error, "适配器返回错误")}`);
       }
 
-      let parsed: z.output<typeof rawCatalogSchema>;
-      try {
-        parsed = rawCatalogSchema.parse(JSON.parse(stdout));
-      } catch {
-        throw new Error("读取 Magpie 模型目录失败：适配器输出不是有效的目录 JSON");
-      }
+      const parsed = catalogJson(stdout);
+      if (!parsed) throw new Error("读取 Magpie 模型目录失败：适配器输出不是有效的目录 JSON");
 
-      const hash = createHash("sha256").update(stdout).digest("hex");
-      const models = parsed.models.map((item) => item.id);
+      const modelDetails = parsed.models.map((model) => ({
+        id: model.id,
+        name: model.name ?? model.id,
+        levels: model.levels ?? [],
+      }));
+      const catalog = { defaultModel: parsed.default_model, defaultLevel: parsed.default_level, modelDetails };
       return {
-        hash,
+        hash: createHash("sha256").update(JSON.stringify(catalog)).digest("hex"),
         summary: {
+          ...catalog,
           checkedAt: new Date().toISOString(),
-          defaultModel: parsed.default_model,
-          defaultLevel: parsed.default_level,
-          modelCount: models.length,
-          models,
+          modelCount: modelDetails.length,
+          models: modelDetails.map((model) => model.id),
         },
       };
     },

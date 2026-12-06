@@ -18,7 +18,7 @@ async function collect(dir, base, out) {
       await collect(absolute, base, out);
     } else if (entry.isFile() && entry.name.endsWith(".py")) {
       const relativePath = relative(base, absolute).split(sep).join("/");
-      out[relativePath] = await readFile(absolute, "utf8");
+      out[relativePath] = (await readFile(absolute, "utf8")).replaceAll("\r\n", "\n");
     }
   }
 }
@@ -50,7 +50,7 @@ async function main() {
     if (error.code !== "ENOENT") throw error;
   }
   if (args[0] === "--check") {
-    if (existing !== generated) {
+    if (existing?.replaceAll("\r\n", "\n") !== generated) {
       throw new Error("server/adapter-source.ts is stale; run npm run sync:adapter");
     }
     console.log("Adapter source matches the bundled resource.");
