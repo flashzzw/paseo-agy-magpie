@@ -22,21 +22,34 @@ it("distinguishes a missing file from persisted empty state", () => {
   if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
 });
 
-it("reads legacy managedCommand and retains the old backup", () => {
+it("strips legacy v0.2.0 catalog fields and managedCommand while preserving backup", () => {
   const state = {
     ...emptyState(),
     managed: true,
     backup: { previousCommand: ["custom-agy", "acp"], hadEntry: true, capturedAt: "2026-12-04T09:00:00Z" },
   };
-  writeFileSync(target, JSON.stringify({ ...state, agyVersion: undefined, managedCommand: ["python", "launch.py"] }));
+  writeFileSync(
+    target,
+    JSON.stringify({
+      ...state,
+      agyVersion: undefined,
+      managedCommand: ["python", "launch.py"],
+      lastCatalogHash: "abc123",
+      lastCatalogSummary: { checkedAt: "now", defaultModel: "m", defaultLevel: "high", modelCount: 1, models: ["m"] },
+      lastRefreshedAt: "2026-12-04T09:05:00Z",
+    }),
+  );
   expect(store.read()).toEqual({ status: "ok", state });
 });
 
-it.each(["{\"backup\":", "{\"version\":1,\"managed\":\"yes\"}"])("reports corrupt data and preserves its contents", (raw) => {
-  writeFileSync(target, raw);
-  expect(store.read()).toMatchObject({ status: "corrupt", rawError: expect.any(String), state: emptyState() });
-  expect(readFileSync(target, "utf8")).toBe(raw);
-});
+it.each(['{"backup":', '{"version":1,"managed":"yes"}'])(
+  "reports corrupt data and preserves its contents",
+  (raw) => {
+    writeFileSync(target, raw);
+    expect(store.read()).toMatchObject({ status: "corrupt", rawError: expect.any(String), state: emptyState() });
+    expect(readFileSync(target, "utf8")).toBe(raw);
+  },
+);
 
 it("identifies the invalid field in a schema diagnostic", () => {
   writeFileSync(target, JSON.stringify({ ...emptyState(), managed: "invalid" }));

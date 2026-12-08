@@ -1,5 +1,4 @@
 import { TARGET_PROVIDER_ID, type ManagementMode, type ManagerStatus, type ResolvedPaths } from "../shared/rpc";
-import type { AgyMagpieSettings } from "../shared/settings";
 import { commandsEqual, isOwnManagedCommand, type PluginPaths } from "./paths";
 import type { ManagerState, StateReadResult } from "./state";
 
@@ -19,13 +18,22 @@ export function deriveManagerStatus(input: {
   stateRead: StateReadResult;
   currentCommand: string[] | null;
   desiredCommand: string[] | null;
+  staticModelsOverride: boolean;
   paths: PluginPaths;
   resolvedPaths: ResolvedPaths;
   defaultPaths: ResolvedPaths;
-  settings: Pick<AgyMagpieSettings, "autoRefreshEnabled" | "refreshIntervalSeconds">;
   settingsError: string | null;
 }): ManagerStatus {
-  const { stateRead, currentCommand, desiredCommand, paths, resolvedPaths, defaultPaths, settings, settingsError } = input;
+  const {
+    stateRead,
+    currentCommand,
+    desiredCommand,
+    staticModelsOverride,
+    paths,
+    resolvedPaths,
+    defaultPaths,
+    settingsError,
+  } = input;
   const { state } = stateRead;
   const mode = deriveManagementMode(state, currentCommand, desiredCommand, paths);
 
@@ -35,18 +43,15 @@ export function deriveManagerStatus(input: {
     managed: state.managed,
     canRestore: state.managed || state.backup !== null || mode === "stale_unmanaged",
     stateCorrupt: stateRead.status === "corrupt",
-    watcherActive: state.managed && mode !== "external_override" && settings.autoRefreshEnabled,
+    staticModelsOverride,
     agyVersion: state.agyVersion,
     currentCommand,
     desiredCommand,
     adapterConfigPath: paths.adapterConfigPath,
+    searchPolicyPath: paths.searchPolicyPath,
     resolvedPaths,
     defaultPaths,
     backup: state.backup,
-    autoRefreshEnabled: settings.autoRefreshEnabled,
-    refreshIntervalSeconds: settings.refreshIntervalSeconds,
-    catalog: state.lastCatalogSummary,
-    lastRefreshedAt: state.lastRefreshedAt,
     lastError: state.lastError,
     settingsError,
   };

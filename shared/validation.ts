@@ -6,8 +6,7 @@ export type ValidationErrorCode =
   | "gateway_host_or_port"
   | "app_data_dir_invalid"
   | "timeout_invalid"
-  | "heartbeat_invalid"
-  | "refresh_interval_invalid";
+  | "heartbeat_invalid";
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
@@ -73,7 +72,7 @@ function parsePort(portText: string | undefined): boolean {
 /**
  * Validates and normalizes the Magpie gateway base URL across client (React Native/Web)
  * and server (Node) without relying on platform-specific URL parser quirks.
- * Aligns with `adapter/agy_magpie/config.py` rules (including rejecting port 0).
+ * Aligns with `adapter/config.ts` rules (including rejecting port 0).
  */
 export function validateGatewayUrl(raw: string): ValidationResult<string> {
   const trimmed = raw.trim();

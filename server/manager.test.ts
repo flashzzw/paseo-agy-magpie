@@ -2,44 +2,50 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { preflightOutputSchema, statusSchema } from "../shared/rpc";
+import { preflightOutputSchema, statusSchema, type GatewayCheckSummary } from "../shared/rpc";
 import { settingsSchema, type AgyMagpieSettings } from "../shared/settings";
 import { describeDefaultPaths } from "./config";
 import { AntigravityManager, type SettingsReader } from "./manager";
 import { buildManagedCommand, createPluginPaths } from "./paths";
-import type { AdapterProbe, CatalogProbeResult } from "./probe";
+import type { AdapterProbe } from "./probe";
 import type { PaseoControl } from "./provider-control";
 import { emptyState, FileStateStore } from "./state";
 
 const NOW = "2026-12-04T10:00:00.000Z";
 const externalCommand = ["custom-agy", "acp"];
-const catalog: CatalogProbeResult = {
-  hash: "hash-1",
-  summary: {
-    checkedAt: NOW,
-    defaultModel: "test/one",
-    defaultLevel: "high",
-    modelCount: 1,
-    models: ["test/one"],
-    modelDetails: [{ id: "test/one", name: "One", levels: ["low", "high"] }],
-  },
+const gatewayReport: GatewayCheckSummary = {
+  checkedAt: NOW,
+  localModelCount: 2,
+  remoteModelCount: 3,
+  matchedModelCount: 2,
+  defaultModel: "test/one",
+  defaultLevel: "high",
 };
 
 type Patch = Parameters<PaseoControl["config"]["patch"]>[0];
 let home: string;
-beforeEach(() => { home = mkdtempSync(join(tmpdir(), "agy-magpie-manager-")); });
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "agy-magpie-manager-"));
+});
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-function fixture(options: { command?: string[]; settings?: Partial<AgyMagpieSettings> } = {}) {
+function fixture(options: { command?: string[]; models?: unknown[]; settings?: Partial<AgyMagpieSettings> } = {}) {
   const paths = createPluginPaths(home);
-  const launcher = paths.launcherFor("digest");
+  const launcher = paths.launcherPath;
   const store = new FileStateStore(paths.statePath);
   const write = vi.spyOn(store, "write");
-  let entry: NonNullable<Patch["providers"]>[string] | undefined = { enabled: true, command: options.command };
+  let entry: (NonNullable<Patch["providers"]>[string] & { models?: unknown[] }) | undefined = {
+    enabled: true,
+    command: options.command,
+    ...(options.models ? { models: options.models } : {}),
+  };
   const setLiveCommand = (command: string[] | null) => {
     entry = command ? { ...entry, command } : { enabled: true };
   };
-  const response = () => ({ requestId: "test", config: { providers: entry ? { antigravity: structuredClone(entry) } : {} } });
+  const response = () => ({
+    requestId: "test",
+    config: { providers: entry ? { antigravity: structuredClone(entry) } : {} },
+  });
   const get = vi.fn(async () => response());
   const patch = vi.fn(async (update: Patch) => {
     if (update.removeProviders?.includes("antigravity")) entry = undefined;
@@ -50,47 +56,114 @@ function fixture(options: { command?: string[]; settings?: Partial<AgyMagpieSett
   const refresh = vi.fn<PaseoControl["providers"]["refresh"]>();
   const paseo: PaseoControl = { config: { get, patch }, providers: { refresh } };
 
-  let values = settingsSchema.parse({ gatewayUrl: "http://127.0.0.1:8790/base", pythonBinary: "python3", ...options.settings });
+  let values = settingsSchema.parse({
+    gatewayUrl: "http://127.0.0.1:8790/base",
+    nodeBinary: "/usr/bin/node",
+    ...options.settings,
+  });
   let revision = 0;
-  const settings: SettingsReader = { async read() { return { status: "ready", revision: String(revision), values }; } };
+  const settings: SettingsReader = {
+    async read() {
+      return { status: "ready", revision: String(revision), values };
+    },
+  };
   const setSettings = (next: Partial<AgyMagpieSettings>) => {
     values = settingsSchema.parse({ ...values, ...next });
     revision++;
   };
   const probe = {
     checkVersion: vi.fn<AdapterProbe["checkVersion"]>().mockResolvedValue("agy 1.6.0"),
-    readCatalog: vi.fn<AdapterProbe["readCatalog"]>().mockResolvedValue(catalog),
+    checkGateway: vi.fn<AdapterProbe["checkGateway"]>().mockResolvedValue(gatewayReport),
   };
   const checkFiles = vi.fn(() => {});
-  const makeManager = (launchPath = launcher) => new AntigravityManager({ paths, launcher: launchPath, store, probe, settings, checkFiles, now: () => NOW });
+  const makeManager = (launchPath = launcher) =>
+    new AntigravityManager({ paths, launcher: launchPath, store, probe, settings, checkFiles, now: () => NOW });
   const manager = makeManager();
-  return { manager, paths, launcher, store, write, paseo, get, patch, refresh, setLiveCommand, setSettings, probe, checkFiles, makeManager };
+  return {
+    manager,
+    paths,
+    launcher,
+    store,
+    write,
+    paseo,
+    get,
+    patch,
+    refresh,
+    setLiveCommand,
+    setSettings,
+    probe,
+    checkFiles,
+    makeManager,
+  };
 }
 
 it("takes over and restores the first backup while preserving other provider fields", async () => {
-  const { manager, paths, launcher, paseo, get, patch, probe, refresh, setSettings } = fixture({ command: externalCommand });
+  const { manager, paths, launcher, paseo, get, patch, probe, refresh, setSettings } = fixture({
+    command: externalCommand,
+  });
   const taken = await manager.apply(paseo);
   expect(statusSchema.parse(taken)).toMatchObject({
     mode: "active",
     managed: true,
-    watcherActive: true,
+    staticModelsOverride: false,
     agyVersion: "agy 1.6.0",
-    currentCommand: buildManagedCommand("python3", launcher, paths.adapterConfigPath),
-    catalog: catalog.summary,
+    currentCommand: buildManagedCommand("/usr/bin/node", launcher, paths.adapterConfigPath),
+    searchPolicyPath: paths.searchPolicyPath,
     backup: { capturedAt: NOW, hadEntry: true, previousCommand: externalCommand },
   });
   expect(get).toHaveBeenCalledOnce();
   expect(refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["antigravity"] });
-  setSettings({ pythonBinary: "alternate-python" });
+
+  setSettings({ nodeBinary: "/custom/node" });
   const reapplied = await manager.apply(paseo, { skipVersionCheck: true });
   expect(reapplied.backup).toEqual(taken.backup);
   expect(reapplied.agyVersion).toBe(taken.agyVersion);
   expect(probe.checkVersion).toHaveBeenCalledOnce();
 
   const restored = await manager.restore(paseo, { target: "backup" });
-  expect(restored).toMatchObject({ mode: "unmanaged", watcherActive: false, currentCommand: externalCommand, backup: null, agyVersion: null });
+  expect(restored).toMatchObject({ mode: "unmanaged", currentCommand: externalCommand, backup: null, agyVersion: null });
   expect(patch).toHaveBeenLastCalledWith({ providers: { antigravity: { command: externalCommand } } });
-  expect((await paseo.config.get()).config.providers).toEqual({ antigravity: { enabled: true, command: externalCommand } });
+  expect((await paseo.config.get()).config.providers).toEqual({
+    antigravity: { enabled: true, command: externalCommand },
+  });
+});
+
+it("surfaces staticModelsOverride read-only without modifying providers.antigravity.models", async () => {
+  const { manager, paseo } = fixture({ models: [{ id: "legacy-static" }] });
+  const status = await manager.status(paseo);
+  expect(status.staticModelsOverride).toBe(true);
+  const applied = await manager.apply(paseo);
+  expect(applied.staticModelsOverride).toBe(true);
+});
+
+it("classifies a legacy v0.2.0 Python runtime command as outdated and upgrades cleanly preserving backup", async () => {
+  const { manager, paths, paseo, store, setLiveCommand } = fixture({ command: externalCommand });
+  const legacyBackup = { capturedAt: NOW, hadEntry: true, previousCommand: externalCommand };
+  store.write({ ...emptyState(), managed: true, backup: legacyBackup });
+  setLiveCommand(
+    buildManagedCommand(
+      "/usr/bin/python3",
+      join(paths.runtimeEntryDir("a".repeat(64)), "launch.py"),
+      paths.adapterConfigPath,
+    ),
+  );
+
+  expect(await manager.status(paseo)).toMatchObject({ mode: "outdated", managed: true });
+  const upgraded = await manager.apply(paseo);
+  expect(upgraded).toMatchObject({
+    mode: "active",
+    currentCommand: buildManagedCommand("/usr/bin/node", paths.launcherPath, paths.adapterConfigPath),
+    backup: legacyBackup,
+  });
+});
+
+it("records discovery refresh failure on apply without rolling back takeover", async () => {
+  const { manager, paseo, refresh, store } = fixture();
+  refresh.mockRejectedValueOnce(new Error("daemon temporarily unavailable"));
+  const applied = await manager.apply(paseo);
+  expect(applied.mode).toBe("active");
+  expect(applied.lastError).toContain("daemon temporarily unavailable");
+  expect(store.read().state.lastError).toContain("daemon temporarily unavailable");
 });
 
 it("restores the default command, refreshes the catalog and clears management metadata", async () => {
@@ -115,7 +188,7 @@ it("abandons management without patching or refreshing an external command and b
   refresh.mockClear();
 
   const abandoned = await manager.restore(paseo, { target: "abandon" });
-  expect(abandoned).toMatchObject({ mode: "unmanaged", watcherActive: false, currentCommand: externalCommand, backup: null });
+  expect(abandoned).toMatchObject({ mode: "unmanaged", currentCommand: externalCommand, backup: null });
   expect(listener).toHaveBeenCalledExactlyOnceWith(abandoned);
   expect(store.read().state).toEqual(emptyState());
   expect(patch).not.toHaveBeenCalled();
@@ -130,7 +203,7 @@ it("preserves an unrelated provider on a restore from an unmanaged state", async
 });
 
 it("reports host defaults separately from paths configured by the user", async () => {
-  const overrides = { keyFile: "custom.key", pythonBinary: "custom-python" };
+  const overrides = { keyFile: "custom.key", nodeBinary: "/custom/node" };
   const { manager, paseo } = fixture({ settings: overrides });
   const status = statusSchema.parse(await manager.status(paseo));
   expect(status.defaultPaths).toEqual(describeDefaultPaths());
@@ -142,12 +215,12 @@ it("requires corrupt-state acknowledgement and preserves the unreadable backup u
   const corrupt = '{"backup":';
   mkdirSync(paths.root, { recursive: true });
   writeFileSync(paths.statePath, corrupt);
-  expect(await manager.status(paseo)).toMatchObject({ stateCorrupt: true, watcherActive: false });
+  expect(await manager.status(paseo)).toMatchObject({ stateCorrupt: true });
   get.mockClear();
 
   await expect(manager.apply(paseo)).rejects.toThrow(/state\.json 已损坏.*原始备份/);
   expect(manager.rejectedSettingsRevision).toBe("0");
-  await expect(manager.backgroundTick(paseo)).resolves.toMatchObject({ ran: false });
+  await expect(manager.syncManagedAdapterConfig()).resolves.toBe(false);
   expect(readFileSync(paths.statePath, "utf8")).toBe(corrupt);
   expect(existsSync(paths.adapterConfigPath)).toBe(false);
   expect(get).not.toHaveBeenCalled();
@@ -155,7 +228,9 @@ it("requires corrupt-state acknowledgement and preserves the unreadable backup u
   expect(write).not.toHaveBeenCalled();
 
   expect(await manager.apply(paseo, { acknowledgeCorruptState: true })).toMatchObject({
-    mode: "active", stateCorrupt: false, backup: null,
+    mode: "active",
+    stateCorrupt: false,
+    backup: null,
   });
   expect(manager.rejectedSettingsRevision).toBeUndefined();
 });
@@ -164,7 +239,7 @@ it("recovers corrupt state by restoring the default command and preserving provi
   const { manager, paseo, patch, paths, refresh, setLiveCommand, setSettings, store } = fixture();
   await manager.apply(paseo);
   setLiveCommand(externalCommand);
-  setSettings({ pythonBinary: "other-python" });
+  setSettings({ nodeBinary: "/other/node" });
   const corrupt = '{"backup":';
   writeFileSync(paths.statePath, corrupt);
   await expect(manager.apply(paseo)).rejects.toThrow("state.json 已损坏");
@@ -177,7 +252,9 @@ it("recovers corrupt state by restoring the default command and preserving provi
   expect(refresh).not.toHaveBeenCalled();
 
   await expect(manager.restore(paseo, { target: "default" })).resolves.toMatchObject({
-    mode: "unmanaged", currentCommand: null, stateCorrupt: false,
+    mode: "unmanaged",
+    currentCommand: null,
+    stateCorrupt: false,
   });
   expect((await paseo.config.get()).config.providers).toEqual({ antigravity: { enabled: true } });
   expect(refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["antigravity"] });
@@ -186,7 +263,7 @@ it("recovers corrupt state by restoring the default command and preserving provi
   expect(manager.rejectedSettingsRevision).toBeUndefined();
 });
 
-it("preserves adapter config when external override blocks apply, refresh or the watcher", async () => {
+it("preserves adapter config when external override blocks apply", async () => {
   const { manager, paseo, paths, probe, setLiveCommand, setSettings, write } = fixture();
   const first = await manager.apply(paseo);
   const original = readFileSync(paths.adapterConfigPath, "utf8");
@@ -195,11 +272,10 @@ it("preserves adapter config when external override blocks apply, refresh or the
   write.mockClear();
   probe.checkVersion.mockClear();
 
-  expect(await manager.status(paseo)).toMatchObject({ mode: "external_override", watcherActive: false });
+  expect(await manager.status(paseo)).toMatchObject({ mode: "external_override" });
   await expect(manager.apply(paseo)).rejects.toThrow("已被外部修改");
   expect(manager.rejectedSettingsRevision).toBe("1");
-  await expect(manager.refresh(paseo)).rejects.toThrow("重新接管");
-  expect(await manager.backgroundTick(paseo)).toMatchObject({ ran: false, suspend: true });
+  expect(await manager.syncManagedAdapterConfig()).toBe(false);
   expect(readFileSync(paths.adapterConfigPath, "utf8")).toBe(original);
   expect(probe.checkVersion).not.toHaveBeenCalled();
   expect(write).not.toHaveBeenCalled();
@@ -211,55 +287,30 @@ it("preserves adapter config when external override blocks apply, refresh or the
   expect(manager.rejectedSettingsRevision).toBeUndefined();
 });
 
-it.each(["refresh", "backgroundTick"] as const)("classifies a cleared managed command as outdated and repairs it with %s", async (operation) => {
-  const { manager, paseo, setLiveCommand } = fixture();
+it("syncs adapter.json locally when managed settings change and skips when unmanaged or unchanged", async () => {
+  const { manager, paseo, paths, setSettings } = fixture();
+  expect(await manager.syncManagedAdapterConfig()).toBe(false);
+  expect(existsSync(paths.adapterConfigPath)).toBe(false);
+
   await manager.apply(paseo);
-  setLiveCommand(null);
-  expect(await manager.status(paseo)).toMatchObject({ mode: "outdated", watcherActive: true });
-  await manager[operation](paseo);
-  expect(await manager.status(paseo)).toMatchObject({ mode: "active" });
-});
+  expect(await manager.syncManagedAdapterConfig()).toBe(false);
 
-it("classifies a leftover plugin command as stale_unmanaged and refuses a refresh", async () => {
-  const { manager, paths, launcher, paseo, setLiveCommand } = fixture();
-  setLiveCommand(buildManagedCommand("python3", launcher, paths.adapterConfigPath));
-  expect(await manager.status(paseo)).toMatchObject({ mode: "stale_unmanaged", canRestore: true, watcherActive: false });
-  await expect(manager.refresh(paseo)).rejects.toThrow("请先接管");
-  expect(existsSync(paths.adapterConfigPath)).toBe(false);
-});
-
-it("updates a previous launcher on the startup tick and retains the original backup", async () => {
-  const { manager, paths, paseo, makeManager } = fixture({ command: externalCommand, settings: { autoRefreshEnabled: false } });
-  const taken = await manager.apply(paseo);
-  expect(taken.watcherActive).toBe(false);
-  const launcher = paths.launcherFor("upgraded");
-  const upgraded = makeManager(launcher);
-  expect(await upgraded.status(paseo)).toMatchObject({ mode: "outdated" });
-  expect(await upgraded.backgroundTick(paseo)).toMatchObject({ ran: true, refreshed: true });
-  expect(await upgraded.status(paseo)).toMatchObject({
-    mode: "active", currentCommand: buildManagedCommand("python3", launcher, paths.adapterConfigPath), backup: taken.backup,
+  setSettings({ gatewayUrl: "https://updated-gateway.test" });
+  expect(await manager.syncManagedAdapterConfig()).toBe(true);
+  expect(JSON.parse(readFileSync(paths.adapterConfigPath, "utf8"))).toMatchObject({
+    gatewayUrl: "https://updated-gateway.test",
   });
+  expect(await manager.syncManagedAdapterConfig()).toBe(false);
 });
 
-it("tracks invalid settings as rejected and clears the revision after a successful no-op restore", async () => {
-  const { manager, paseo, paths, patch, probe } = fixture({ settings: { gatewayUrl: "" } });
-  await expect(manager.apply(paseo)).rejects.toThrow("请先完善插件设置");
-  expect(manager.rejectedSettingsRevision).toBe("0");
-  expect(probe.checkVersion).not.toHaveBeenCalled();
-  expect(existsSync(paths.adapterConfigPath)).toBe(false);
-  await expect(manager.restore(paseo)).resolves.toMatchObject({ mode: "unmanaged" });
-  expect(manager.rejectedSettingsRevision).toBeUndefined();
-  expect(patch).not.toHaveBeenCalled();
-});
-
-it.each(["apply", "refresh", "backgroundTick"] as const)("probes a temporary config before %s replaces the live command", async (operation) => {
-  const { manager, paseo, paths, probe, patch, setSettings, store } = fixture();
+it("probes a temporary config before apply replaces adapter.json or live command", async () => {
+  const { manager, paseo, paths, probe, patch, setSettings } = fixture();
   const applied = await manager.apply(paseo);
   const original = readFileSync(paths.adapterConfigPath, "utf8");
-  setSettings({ pythonBinary: "other-python", gatewayUrl: "https://other-gateway.test" });
+  setSettings({ nodeBinary: "/other/node", gatewayUrl: "https://other-gateway.test" });
   patch.mockClear();
-  probe.readCatalog.mockClear();
   probe.checkVersion.mockClear();
+
   const checkTemporaryConfig = vi.fn((_config: unknown, _launcher: string, path: string, signal?: AbortSignal) => {
     expect(path).toMatch(/preflight\..+\.json$/);
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ gatewayUrl: "https://other-gateway.test" });
@@ -269,100 +320,44 @@ it.each(["apply", "refresh", "backgroundTick"] as const)("probes a temporary con
   });
   probe.checkVersion.mockImplementationOnce(async (...args) => {
     checkTemporaryConfig(...args);
-    throw new Error("AGY 启动检查失败：ENOENT token=fake-credential");
+    throw new Error("Node / AGY 启动检查失败：ENOENT");
   });
 
-  if (operation === "backgroundTick") {
-    const error = "AGY 启动检查失败：ENOENT token=[REDACTED]";
-    await expect(manager.backgroundTick(paseo)).resolves.toEqual({ ran: true, refreshed: false, error });
-    expect(store.read().state.lastError).toBe(error);
-  } else {
-    await expect(manager[operation](paseo)).rejects.toThrow("ENOENT");
-    expect(manager.rejectedSettingsRevision).toBe(operation === "apply" ? "1" : undefined);
-  }
+  await expect(manager.apply(paseo)).rejects.toThrow("ENOENT");
+  expect(manager.rejectedSettingsRevision).toBe("1");
   expect(manager.appliedSettingsRevision).toBe("0");
   expect(readFileSync(paths.adapterConfigPath, "utf8")).toBe(original);
   await expect(manager.status(paseo)).resolves.toMatchObject({ currentCommand: applied.currentCommand });
-  expect(probe.readCatalog).not.toHaveBeenCalled();
-  expect(readdirSync(paths.root)).toEqual(["adapter.json", "state.json"]);
+  expect(readdirSync(paths.root).sort()).toEqual(["adapter.json", "state.json"]);
 
   probe.checkVersion.mockImplementationOnce(async (...args) => {
     checkTemporaryConfig(...args);
     return "agy 1.7.0";
   });
-  await manager[operation](paseo);
+  await manager.apply(paseo);
   expect(checkTemporaryConfig).toHaveBeenCalledTimes(2);
-  expect(readdirSync(paths.root)).toEqual(["adapter.json", "state.json"]);
   expect(readFileSync(paths.adapterConfigPath, "utf8")).toContain("https://other-gateway.test");
-  await expect(manager.status(paseo)).resolves.toMatchObject({ mode: "active", currentCommand: expect.arrayContaining(["other-python"]) });
-  if (operation !== "backgroundTick") expect(manager.appliedSettingsRevision).toBe("1");
-  expect(manager.rejectedSettingsRevision).toBeUndefined();
-});
-
-it("lets manual refresh apply a previously rejected revision after a successful version probe", async () => {
-  const { manager, paseo, setSettings, probe } = fixture();
-  await manager.apply(paseo);
-  setSettings({ pythonBinary: "other-python" });
-  probe.checkVersion.mockRejectedValueOnce(new Error("version probe failed"));
-  await expect(manager.apply(paseo)).rejects.toThrow("version probe failed");
-  expect(manager.rejectedSettingsRevision).toBe("1");
-
-  await expect(manager.refresh(paseo)).resolves.toMatchObject({ mode: "active" });
-  expect(manager.appliedSettingsRevision).toBe("1");
-  expect(manager.rejectedSettingsRevision).toBeUndefined();
-});
-
-it("broadcasts successful writes and tick errors without rewriting unchanged state", async () => {
-  const { manager, paseo, probe, write, refresh } = fixture();
-  manager.subscribeStatus(() => { throw new Error("listener failed"); });
-  const listener = vi.fn();
-  const unsubscribe = manager.subscribeStatus(listener);
-  const applied = await manager.apply(paseo);
-  expect(listener).toHaveBeenCalledExactlyOnceWith(applied);
-
-  listener.mockClear();
-  write.mockClear();
-  probe.readCatalog.mockResolvedValueOnce({ ...catalog, summary: { ...catalog.summary, checkedAt: "different time" } });
-  expect(await manager.backgroundTick(paseo)).toEqual({ ran: true, refreshed: false, error: null });
-  expect(refresh).toHaveBeenCalledTimes(1);
-  expect(write).not.toHaveBeenCalled();
-  expect(listener).not.toHaveBeenCalled();
-
-  probe.readCatalog.mockRejectedValueOnce(new Error("offline Bearer fake-token"));
-  expect(await manager.backgroundTick(paseo)).toMatchObject({ refreshed: false, error: "offline Bearer [REDACTED]" });
-  expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({ lastError: "offline Bearer [REDACTED]" }));
-  probe.readCatalog.mockResolvedValue({ ...catalog, hash: "changed", summary: { ...catalog.summary, defaultLevel: "low" } });
-  expect(await manager.backgroundTick(paseo)).toMatchObject({ refreshed: true, error: null });
-  expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({ lastError: null, catalog: expect.objectContaining({ defaultLevel: "low" }) }));
-  expect(write).toHaveBeenCalledTimes(2);
-  unsubscribe();
-  await manager.refresh(paseo);
-  expect(listener).toHaveBeenCalledTimes(2);
-});
-
-it("retries a failed provider refresh even if the catalog hash stays the same", async () => {
-  const { manager, paseo, refresh, store } = fixture();
-  await manager.apply(paseo);
-  const listener = vi.fn();
-  manager.subscribeStatus(listener);
-  refresh.mockRejectedValueOnce(new Error("daemon temporarily unavailable"));
-
-  expect(await manager.backgroundTick(paseo, { forceRefresh: true })).toMatchObject({
-    ran: true, refreshed: false, error: expect.stringContaining("刷新内置 Antigravity 目录失败"),
+  await expect(manager.status(paseo)).resolves.toMatchObject({
+    mode: "active",
+    currentCommand: expect.arrayContaining(["/other/node"]),
   });
-  expect(store.read().state.lastError).toContain("daemon temporarily unavailable");
-  expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ lastError: expect.any(String) }));
-  expect(await manager.backgroundTick(paseo)).toMatchObject({ ran: true, refreshed: true, error: null });
-  expect(store.read().state.lastError).toBeNull();
 });
 
 it("keeps status and preflight responsive while serialized apply is probing", async () => {
   const { manager, paseo, probe, setSettings } = fixture();
   let begin!: () => void;
   let finish!: () => void;
-  const began = new Promise<void>((resolve) => { begin = resolve; });
-  const blocked = new Promise<void>((resolve) => { finish = resolve; });
-  probe.checkVersion.mockImplementationOnce(async () => { begin(); await blocked; return "working"; });
+  const began = new Promise<void>((resolve) => {
+    begin = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  probe.checkVersion.mockImplementationOnce(async () => {
+    begin();
+    await blocked;
+    return "working";
+  });
   const applying = manager.apply(paseo);
   await began;
   const restoring = manager.restore(paseo, { target: "abandon" });
@@ -377,7 +372,7 @@ it("keeps status and preflight responsive while serialized apply is probing", as
   }
 }, 1_000);
 
-it("preflights draft settings in an isolated 0600 file and returns catalog detail", async () => {
+it("preflights draft settings in an isolated 0600 file and returns gateway health detail", async () => {
   const { manager, probe, checkFiles, paths } = fixture({ settings: { gatewayUrl: "" } });
   mkdirSync(paths.root, { recursive: true });
   writeFileSync(paths.adapterConfigPath, "existing-config");
@@ -388,24 +383,29 @@ it("preflights draft settings in an isolated 0600 file and returns catalog detai
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
     return "draft version";
   });
-  probe.readCatalog.mockImplementationOnce(async (_config, _launcher, path) => {
+  probe.checkGateway.mockImplementationOnce(async (_config, _launcher, path) => {
     expect(existsSync(path)).toBe(true);
-    return catalog;
+    return gatewayReport;
   });
 
   const result = preflightOutputSchema.parse(await manager.preflight({ settings: draft }));
-  expect(result).toMatchObject({ ok: true, agyVersion: "draft version", catalog: catalog.summary });
+  expect(result).toMatchObject({ ok: true, agyVersion: "draft version", gateway: gatewayReport });
   expect(result.steps.map(({ id, status }) => [id, status])).toEqual([
-    ["config", "pass"], ["files", "pass"], ["runtime", "pass"], ["catalog", "pass"],
+    ["config", "pass"],
+    ["files", "pass"],
+    ["runtime", "pass"],
+    ["gateway", "pass"],
   ]);
   expect(checkFiles).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyFile: "/fake/key" }), paths.root);
   expect(readdirSync(paths.root)).toEqual(["adapter.json"]);
   expect(readFileSync(paths.adapterConfigPath, "utf8")).toBe("existing-config");
 });
 
-it("skips dependent preflight steps and removes the temporary file on runtime and catalog failures", async () => {
+it("skips dependent preflight steps and removes the temporary file on runtime and gateway failures", async () => {
   const { manager, probe, checkFiles, paths } = fixture();
-  checkFiles.mockImplementationOnce(() => { throw new Error("keyFile 文件内容为空"); });
+  checkFiles.mockImplementationOnce(() => {
+    throw new Error("keyFile 文件内容为空");
+  });
   expect((await manager.preflight()).steps.map(({ status }) => status)).toEqual(["pass", "fail", "skip", "skip"]);
   expect(probe.checkVersion).not.toHaveBeenCalled();
 
@@ -414,9 +414,9 @@ it("skips dependent preflight steps and removes the temporary file on runtime an
   expect(failedRuntime.steps.map(({ status }) => status)).toEqual(["pass", "pass", "fail", "skip"]);
   expect(failedRuntime.steps[2]?.detail).toBe("version failed secret=[REDACTED]");
   expect(readdirSync(paths.root)).toEqual([]);
-  expect(probe.readCatalog).not.toHaveBeenCalled();
+  expect(probe.checkGateway).not.toHaveBeenCalled();
 
-  probe.readCatalog.mockRejectedValueOnce(new Error("gateway offline"));
+  probe.checkGateway.mockRejectedValueOnce(new Error("gateway offline"));
   expect((await manager.preflight()).steps.map(({ status }) => status)).toEqual(["pass", "pass", "pass", "fail"]);
   expect(readdirSync(paths.root)).toEqual([]);
 });

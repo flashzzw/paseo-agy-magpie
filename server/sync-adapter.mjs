@@ -1,6 +1,6 @@
-// Generates server/adapter-source.ts from the Python adapter under adapter/.
-// The generated module is committed so a Git checkout runs without the adapter
-// directory; re-run this script after editing any Python source.
+// Generates server/adapter-source.ts from the pure Node 24 TypeScript adapter under adapter/.
+// The generated module is committed so bundled plugin execution stays self-contained;
+// re-run `npm run sync:adapter` after editing any adapter source file.
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,9 +14,9 @@ async function collect(dir, base, out) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const absolute = join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name === "__pycache__" || entry.name === "tests") continue;
+      if (entry.name === "tests" || entry.name === "__pycache__") continue;
       await collect(absolute, base, out);
-    } else if (entry.isFile() && entry.name.endsWith(".py")) {
+    } else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
       const relativePath = relative(base, absolute).split(sep).join("/");
       out[relativePath] = (await readFile(absolute, "utf8")).replaceAll("\r\n", "\n");
     }

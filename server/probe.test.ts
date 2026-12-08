@@ -12,27 +12,44 @@ let launcher: string;
 let configPath: string;
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "agy-magpie-probe-"));
-  launcher = join(directory, "fake adapter.py");
+  launcher = join(directory, "fake adapter.mjs");
   configPath = join(directory, "adapter.json");
 });
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-const config = resolveAdapterConfig(settingsSchema.parse({
-  gatewayUrl: "https://gateway.test",
-  pythonBinary: process.platform === "win32" ? "python.exe" : "python3",
-}));
-const rawCatalog = {
-  models: [{ id: "test/one", name: "One", levels: ["low", "high"] }, { id: "test/two" }],
-  default_model: "test/one",
-  default_level: "high",
+const config = resolveAdapterConfig(
+  settingsSchema.parse({
+    gatewayUrl: "https://gateway.test",
+    nodeBinary: process.execPath,
+  }),
+);
+
+const rawGatewayReport = {
+  localModelCount: 3,
+  remoteModelCount: 5,
+  matchedModelCount: 2,
+  defaultModel: "test/one",
+  defaultLevel: "high",
 };
 
-function catalogScript(stdout: string) {
-  writeFileSync(launcher, `import sys\nassert sys.argv[1] == '--config'\nassert sys.argv[3] == '--catalog-json'\nprint(${JSON.stringify(stdout)})\n`);
+function gatewayScript(stdout: string) {
+  writeFileSync(
+    launcher,
+    [
+      "if (process.argv[2] !== '--config' || process.argv[4] !== '--check-gateway') process.exit(2);",
+      `process.stdout.write(${JSON.stringify(`${stdout}\n`)});`,
+    ].join("\n"),
+  );
 }
 
 it("returns the reported AGY version", async () => {
-  writeFileSync(launcher, "import sys\nassert sys.argv[1] == '--config'\nassert sys.argv[3] == '--version'\nprint('agy 1.6.0')\n");
+  writeFileSync(
+    launcher,
+    [
+      "if (process.argv[2] !== '--config' || process.argv[4] !== '--version') process.exit(2);",
+      "console.log('agy 1.6.0');",
+    ].join("\n"),
+  );
   await expect(probe.checkVersion(config, launcher, configPath)).resolves.toBe("agy 1.6.0");
 });
 
@@ -41,44 +58,52 @@ it.each([
   ["\n  ", "\n  agy 1.6.0 token=fake-credential\nextra", "agy 1.6.0 token=[REDACTED]"],
   ["", "\n  ", "ok"],
 ])("uses the first available version line and redacts it (%j, %j)", async (stdout, stderr, expected) => {
-  writeFileSync(launcher, `import sys\nsys.stdout.write(${JSON.stringify(stdout)})\nsys.stderr.write(${JSON.stringify(stderr)})\n`);
+  writeFileSync(
+    launcher,
+    `process.stdout.write(${JSON.stringify(stdout)});\nprocess.stderr.write(${JSON.stringify(stderr)});\n`,
+  );
   await expect(probe.checkVersion(config, launcher, configPath)).resolves.toBe(expected);
 });
 
-it("accepts whole pretty JSON and the last valid catalog among stdout log lines", async () => {
-  catalogScript(JSON.stringify(rawCatalog, null, 2));
-  const result = await probe.readCatalog(config, launcher, configPath);
-  expect(result.summary).toMatchObject({
+it("accepts whole pretty JSON and the last valid gateway check report among stdout log lines", async () => {
+  gatewayScript(JSON.stringify(rawGatewayReport, null, 2));
+  const result = await probe.checkGateway(config, launcher, configPath);
+  expect(result).toMatchObject({
+    localModelCount: 3,
+    remoteModelCount: 5,
+    matchedModelCount: 2,
     defaultModel: "test/one",
     defaultLevel: "high",
-    modelCount: 2,
-    models: ["test/one", "test/two"],
-    modelDetails: [{ id: "test/one", name: "One", levels: ["low", "high"] }, { id: "test/two", name: "test/two", levels: [] }],
+    checkedAt: expect.any(String),
   });
+
   for (const stdout of [
-    `initial log\n${JSON.stringify(rawCatalog)}`,
-    `before\r\n${JSON.stringify({ ...rawCatalog, default_level: "low" })}\r\n  ${JSON.stringify(rawCatalog)}\r\n{"models":[]}\r\n{unfinished\r\nafter`,
+    `initial log\n${JSON.stringify(rawGatewayReport)}`,
+    `before\r\n${JSON.stringify({ ...rawGatewayReport, matchedModelCount: 1 })}\r\n  ${JSON.stringify(rawGatewayReport)}\r\n{"localModelCount":"bad"}\r\n{unfinished\r\nafter`,
   ]) {
-    catalogScript(stdout);
-    await expect(probe.readCatalog(config, launcher, configPath)).resolves.toMatchObject({ hash: result.hash });
+    gatewayScript(stdout);
+    await expect(probe.checkGateway(config, launcher, configPath)).resolves.toMatchObject({
+      matchedModelCount: 2,
+    });
   }
 });
 
-it("rejects stdout without any schema-valid catalog", async () => {
-  catalogScript('before\n{"models":[]}\n{unfinished');
-  await expect(probe.readCatalog(config, launcher, configPath)).rejects.toThrow("适配器输出不是有效的目录 JSON");
-});
-
-it("accepts a catalog over the previous 2 MiB stdout cap", async () => {
-  writeFileSync(launcher, `import json\nprint(json.dumps({"models": [{"id": "test/one", "name": "x" * (3 * 1024 * 1024)}], "default_model": "test/one", "default_level": "high"}))\n`);
-  const catalog = await probe.readCatalog(config, launcher, configPath);
-  expect(catalog.summary.modelCount).toBe(1);
+it("rejects stdout without any schema-valid gateway report", async () => {
+  gatewayScript('before\n{"models":[]}\n{unfinished');
+  await expect(probe.checkGateway(config, launcher, configPath)).rejects.toThrow("适配器输出不是有效的诊断 JSON");
 });
 
 it("returns a sanitized stderr diagnostic on nonzero exit", async () => {
-  writeFileSync(launcher, "import sys\nprint('trace line\\nrequest failed Bearer fake-credential\\n', file=sys.stderr)\nsys.exit(7)\n");
-  await expect(probe.checkVersion(config, launcher, configPath)).rejects.toThrow("AGY 启动检查失败：request failed Bearer [REDACTED]");
-  await expect(probe.readCatalog(config, launcher, configPath)).rejects.toThrow("读取 Magpie 模型目录失败：request failed Bearer [REDACTED]");
+  writeFileSync(
+    launcher,
+    "console.error('trace line\\nrequest failed Bearer fake-credential\\n');\nprocess.exit(7);\n",
+  );
+  await expect(probe.checkVersion(config, launcher, configPath)).rejects.toThrow(
+    "Node / AGY 启动检查失败：request failed Bearer [REDACTED]",
+  );
+  await expect(probe.checkGateway(config, launcher, configPath)).rejects.toThrow(
+    "Magpie 网关连通性检查失败：request failed Bearer [REDACTED]",
+  );
 });
 
 it("checks readable regular files and requires a nonblank key", () => {

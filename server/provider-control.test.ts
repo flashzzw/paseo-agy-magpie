@@ -6,9 +6,9 @@ const metadata = { providers: [{ provider: "antigravity", model: "test" }, { pro
 const extras = { enabled: true, paseoTools: { enabled: true }, extra: { value: 42 } };
 const external = ["custom-agy", "acp"];
 
-function fixture(applyPatch = true) {
+function fixture(applyPatch = true, extraFields: Record<string, unknown> = {}) {
   let config = {
-    providers: { antigravity: { ...extras, command: external } } as Patch["providers"],
+    providers: { antigravity: { ...extras, ...extraFields, command: external } } as Patch["providers"],
     metadataGeneration: metadata,
   };
   const response = () => ({ requestId: "test", config: structuredClone(config) });
@@ -22,9 +22,9 @@ function fixture(applyPatch = true) {
       for (const key of update.removeProviders ?? []) delete providers[key];
       const metadataGeneration = {
         instructions: update.metadataGeneration?.instructions ?? config.metadataGeneration.instructions,
-        providers: update.metadataGeneration?.providers ?? config.metadataGeneration.providers.filter(
-          ({ provider }) => !update.removeProviders?.includes(provider),
-        ),
+        providers:
+          update.metadataGeneration?.providers ??
+          config.metadataGeneration.providers.filter(({ provider }) => !update.removeProviders?.includes(provider)),
       };
       config = { providers, metadataGeneration };
     }
@@ -35,14 +35,21 @@ function fixture(applyPatch = true) {
   return { control, get, patch, refresh };
 }
 
-it("patches and verifies the managed command while preserving provider fields", async () => {
-  const { control, patch, refresh } = fixture();
-  const command = ["python3", "launch.py", "acp"];
+it("patches and verifies the managed command while preserving provider fields and detecting static models", async () => {
+  const { control, patch, refresh } = fixture(true, { models: [{ id: "static-model" }] });
+  const command = [process.execPath, "launch.ts", "acp"];
   expect(await control.setCommand(command)).toEqual(command);
   expect(patch).toHaveBeenCalledExactlyOnceWith({ providers: { antigravity: { command } } });
-  expect((await control.read()).entry).toEqual({ ...extras, command });
+  const snap = await control.read();
+  expect(snap.entry).toEqual({ ...extras, models: [{ id: "static-model" }], command });
+  expect(snap.staticModelsOverride).toBe(true);
   await control.refreshCatalog();
   expect(refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["antigravity"] });
+});
+
+it("reports staticModelsOverride as false when models is absent or empty", async () => {
+  expect((await fixture().control.read()).staticModelsOverride).toBe(false);
+  expect((await fixture(true, { models: [] }).control.read()).staticModelsOverride).toBe(false);
 });
 
 it("uses two steps to clear the command while preserving extras and metadataGeneration", async () => {

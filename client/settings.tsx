@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -14,14 +14,11 @@ import {
   SettingsCard,
   SettingsInput,
   SettingsSection,
-  SettingsSwitch,
   useToast,
-  type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
 import {
   applyRpc,
   preflightRpc,
-  refreshRpc,
   restoreRpc,
   statusRpc,
   statusSubscription,
@@ -57,17 +54,16 @@ import {
   type SemanticTone,
 } from "./components";
 import { messages } from "./messages";
-import { ModelCatalogSection } from "./model-catalog";
+import { buildSearchHookInstallCommand } from "./search-hook-command";
 
-type TextFieldKey = Exclude<keyof AgyMagpieSettings, "autoRefreshEnabled">;
+type TextFieldKey = keyof AgyMagpieSettings;
 type TextDraft = Record<TextFieldKey, string>;
 type FieldErrors = Partial<Record<TextFieldKey, string>>;
 
 const EMPTY_INPUT = {} as const;
-const REFRESH_PRESETS = [30, 60, 180, 300] as const;
 const ADVANCED_KEYS: readonly TextFieldKey[] = [
   "agyBinary",
-  "pythonBinary",
+  "nodeBinary",
   "profileDir",
   "appDataDir",
   "upstreamTimeoutSeconds",
@@ -90,39 +86,32 @@ function toTextDraft(values: AgyMagpieSettings): TextDraft {
     keyFile: values.keyFile,
     settingsFile: values.settingsFile,
     agyBinary: values.agyBinary,
-    pythonBinary: values.pythonBinary,
+    nodeBinary: values.nodeBinary,
     profileDir: values.profileDir,
     appDataDir: values.appDataDir,
     upstreamTimeoutSeconds: String(values.upstreamTimeoutSeconds),
     heartbeatSeconds: String(values.heartbeatSeconds),
-    refreshIntervalSeconds: String(values.refreshIntervalSeconds),
   };
 }
 
-function countDirtyFields(
-  draft: TextDraft,
-  autoRefresh: boolean,
-  saved: AgyMagpieSettings,
-): number {
+function countDirtyFields(draft: TextDraft, saved: AgyMagpieSettings): number {
   let dirty = 0;
   if (draft.gatewayUrl.trim() !== saved.gatewayUrl) dirty += 1;
   if (draft.keyFile.trim() !== saved.keyFile) dirty += 1;
   if (draft.settingsFile.trim() !== saved.settingsFile) dirty += 1;
   if (draft.agyBinary.trim() !== saved.agyBinary) dirty += 1;
-  if (draft.pythonBinary.trim() !== saved.pythonBinary) dirty += 1;
+  if (draft.nodeBinary.trim() !== saved.nodeBinary) dirty += 1;
   if (draft.profileDir.trim() !== saved.profileDir) dirty += 1;
   if (draft.appDataDir.trim() !== saved.appDataDir) dirty += 1;
   if (draft.upstreamTimeoutSeconds.trim() !== String(saved.upstreamTimeoutSeconds)) dirty += 1;
   if (draft.heartbeatSeconds.trim() !== String(saved.heartbeatSeconds)) dirty += 1;
-  if (autoRefresh !== saved.autoRefreshEnabled) dirty += 1;
-  if (draft.refreshIntervalSeconds.trim() !== String(saved.refreshIntervalSeconds)) dirty += 1;
   return dirty;
 }
 
 function countCustomizedAdvanced(draft: TextDraft): number {
   let count = 0;
   if (draft.agyBinary.trim().length > 0) count += 1;
-  if (draft.pythonBinary.trim().length > 0) count += 1;
+  if (draft.nodeBinary.trim().length > 0) count += 1;
   if (draft.profileDir.trim().length > 0) count += 1;
   if (draft.appDataDir.trim() && draft.appDataDir.trim() !== DEFAULT_APP_DATA_DIR) count += 1;
   if (draft.upstreamTimeoutSeconds.trim() !== String(DEFAULT_UPSTREAM_TIMEOUT_SECONDS)) count += 1;
@@ -149,13 +138,6 @@ function formatCommand(command: readonly string[] | null, fallback: string): str
   return command && command.length > 0 ? command.join(" ") : fallback;
 }
 
-function formatTimestamp(iso: string | null, neverText: string): string {
-  if (!iso) return neverText;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString();
-}
-
 export function AgyMagpieSettingsScreen(props: PluginSurfaceProps) {
   return <SettingsContent key={props.host.id} {...props} />;
 }
@@ -167,7 +149,6 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
   const statusCall = useRpc(statusRpc);
   const applyCall = useRpc(applyRpc);
   const restoreCall = useRpc(restoreRpc);
-  const refreshCall = useRpc(refreshRpc);
   const preflightCall = useRpc(preflightRpc);
   const cache = useQueryClient();
 
@@ -180,7 +161,7 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     refetchOnWindowFocus: false,
   });
 
-  // Live updates when background catalog refresh or settings sync changes host status.
+  // Live updates when apply/restore mutates host status.
   useSubscription(statusSubscription, EMPTY_INPUT, (nextStatus) => {
     cache.setQueryData(queryKey, nextStatus);
   });
@@ -193,10 +174,8 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
       setStatus(next);
       if (next.lastError) {
         toast.show(t("toasts.appliedWithError", { error: next.lastError }), { variant: "warning" });
-      } else if (next.catalog) {
-        toast.show(t("toasts.applied", { count: next.catalog.modelCount }), { variant: "success" });
       } else {
-        toast.show(t("toasts.appliedNoCatalog"), { variant: "success" });
+        toast.show(t("toasts.applied"), { variant: "success" });
       }
     },
     onError: (error) => {
@@ -221,30 +200,17 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     },
   });
 
-  const refreshMutation = useMutation({
-    mutationFn: () => refreshCall(EMPTY_INPUT),
-    onSuccess: (next) => {
-      setStatus(next);
-      if (next.lastError) {
-        toast.error(next.lastError);
-      } else if (next.catalog) {
-        toast.show(t("toasts.refreshed", { count: next.catalog.modelCount }), {
-          variant: "success",
-        });
-      }
-    },
-    onError: (error) => {
-      toast.error(errorText(error) ?? t("notices.lastErrorTitle"));
-    },
-  });
-
   const preflightMutation = useMutation({
     mutationFn: (input: { settings?: AgyMagpieSettings }) => preflightCall(input),
     onSuccess: (result) => {
-      if (result.ok && result.catalog) {
-        toast.show(t("toasts.preflightPass", { count: result.catalog.modelCount }), {
-          variant: "success",
-        });
+      if (result.ok && result.gateway) {
+        toast.show(
+          t("toasts.preflightPass", {
+            matched: result.gateway.matchedModelCount,
+            local: result.gateway.localModelCount,
+          }),
+          { variant: "success" },
+        );
       } else if (!result.ok) {
         toast.show(t("toasts.preflightFail"), { variant: "warning" });
       }
@@ -324,19 +290,16 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     settings.saving ||
     applyMutation.isPending ||
     restoreMutation.isPending ||
-    refreshMutation.isPending ||
     preflightMutation.isPending;
 
   const actionError =
     errorText(applyMutation.error) ??
     errorText(restoreMutation.error) ??
-    errorText(refreshMutation.error) ??
     errorText(preflightMutation.error);
 
   const clearActionErrors = () => {
     applyMutation.reset();
     restoreMutation.reset();
-    refreshMutation.reset();
     preflightMutation.reset();
   };
 
@@ -352,10 +315,8 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
       busy={busy}
       applying={applyMutation.isPending}
       restoring={restoreMutation.isPending}
-      refreshing={refreshMutation.isPending}
       testing={preflightMutation.isPending}
       preflightResult={preflightMutation.data}
-      preflightError={errorText(preflightMutation.error)}
       actionError={actionError}
       onDismissPreflight={() => preflightMutation.reset()}
       onReloadStatus={() => {
@@ -369,10 +330,6 @@ function SettingsContent({ host, theme, layout }: PluginSurfaceProps) {
       onRestore={(target) => {
         clearActionErrors();
         restoreMutation.mutate(target);
-      }}
-      onRefresh={() => {
-        clearActionErrors();
-        refreshMutation.mutate();
       }}
       onPreflight={async (draftValues) => {
         clearActionErrors();
@@ -392,7 +349,6 @@ function ReadySettingsView({
   busy,
   applying,
   restoring,
-  refreshing,
   testing,
   preflightResult,
   actionError,
@@ -400,7 +356,6 @@ function ReadySettingsView({
   onReloadStatus,
   onApply,
   onRestore,
-  onRefresh,
   onPreflight,
 }: {
   theme: PluginSurfaceProps["theme"];
@@ -412,16 +367,13 @@ function ReadySettingsView({
   busy: boolean;
   applying: boolean;
   restoring: boolean;
-  refreshing: boolean;
   testing: boolean;
   preflightResult: PreflightResult | undefined;
-  preflightError: string | undefined;
   actionError: string | undefined;
   onDismissPreflight(): void;
   onReloadStatus(): void;
   onApply(options: { force?: boolean; acknowledgeCorruptState?: boolean }): Promise<void>;
   onRestore(target: RestoreTarget): void;
-  onRefresh(): void;
   onPreflight(draftValues?: AgyMagpieSettings): Promise<void>;
 }) {
   const { t } = useTranslation(messages);
@@ -429,24 +381,19 @@ function ReadySettingsView({
   const values = settingsState.values;
 
   const [draft, setDraft] = useState<TextDraft>(() => toTextDraft(values));
-  const [autoRefresh, setAutoRefresh] = useState(values.autoRefreshEnabled);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   // Incrementing draftEpoch reliably remounts uncontrolled SettingsInput instances on discard/reload.
   const [draftEpoch, setDraftEpoch] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [searchHookOpen, setSearchHookOpen] = useState(false);
   const [pendingApplyConfirm, setPendingApplyConfirm] = useState<
     "external" | "corrupt" | "abandon" | null
   >(null);
   const [preflightUsedDraft, setPreflightUsedDraft] = useState(false);
 
-  const intervalInputRef = useRef<SettingsInputHandle>(null);
-
   const padding = layout.compact ? 16 : 24;
-  const dirtyCount = useMemo(
-    () => countDirtyFields(draft, autoRefresh, values),
-    [draft, autoRefresh, values],
-  );
+  const dirtyCount = useMemo(() => countDirtyFields(draft, values), [draft, values]);
   const customizedAdvancedCount = useMemo(() => countCustomizedAdvanced(draft), [draft]);
   const hasAdvancedError = ADVANCED_KEYS.some((key) => Boolean(fieldErrors[key]));
 
@@ -462,7 +409,6 @@ function ReadySettingsView({
 
   const resetLocalDraft = () => {
     setDraft(toTextDraft(values));
-    setAutoRefresh(values.autoRefreshEnabled);
     setFieldErrors({});
     setPendingApplyConfirm(null);
     setDraftEpoch((n) => n + 1);
@@ -486,8 +432,6 @@ function ReadySettingsView({
         return t("validation.timeoutInvalid");
       case "heartbeat_invalid":
         return t("validation.heartbeatInvalid");
-      case "refresh_interval_invalid":
-        return t("validation.refreshIntervalInvalid");
     }
   };
 
@@ -532,19 +476,6 @@ function ReadySettingsView({
       errors.heartbeatSeconds = heartbeatCheck.message;
     }
 
-    const intervalCheck = autoRefresh
-      ? parseBoundedNumber(draft.refreshIntervalSeconds, {
-          min: 15,
-          max: 86_400,
-          integer: true,
-          code: "refresh_interval_invalid",
-          message: t("validation.refreshIntervalInvalid"),
-        })
-      : ({ ok: true, value: values.refreshIntervalSeconds } as const);
-    if (!intervalCheck.ok) {
-      errors.refreshIntervalSeconds = intervalCheck.message;
-    }
-
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       if (ADVANCED_KEYS.some((key) => Boolean(errors[key]))) {
@@ -559,13 +490,11 @@ function ReadySettingsView({
       keyFile: draft.keyFile.trim(),
       settingsFile: draft.settingsFile.trim(),
       agyBinary: draft.agyBinary.trim(),
-      pythonBinary: draft.pythonBinary.trim(),
+      nodeBinary: draft.nodeBinary.trim(),
       profileDir: draft.profileDir.trim(),
       appDataDir: appDataCheck.ok ? appDataCheck.value : DEFAULT_APP_DATA_DIR,
       upstreamTimeoutSeconds: timeoutCheck.ok ? timeoutCheck.value : DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
       heartbeatSeconds: heartbeatCheck.ok ? heartbeatCheck.value : DEFAULT_HEARTBEAT_SECONDS,
-      autoRefreshEnabled: autoRefresh,
-      refreshIntervalSeconds: intervalCheck.ok ? intervalCheck.value : 60,
     });
 
     if (!candidate.success) {
@@ -582,7 +511,6 @@ function ReadySettingsView({
     const saved = await settingsState.save(parsed, settingsState.revision);
     if (saved) {
       setDraft(toTextDraft(parsed));
-      setAutoRefresh(parsed.autoRefreshEnabled);
       setDraftEpoch((n) => n + 1);
     }
     return saved;
@@ -644,25 +572,6 @@ function ReadySettingsView({
   const hasCustomBackup = Boolean(status?.backup?.previousCommand);
   const defaultPaths = status?.defaultPaths;
 
-  const watcherBadge = status?.watcherActive
-    ? {
-        label: t("statusBar.watcherOn", { seconds: status.refreshIntervalSeconds }),
-        tone: "success" as SemanticTone,
-        icon: "Activity",
-      }
-    : status?.managed && status.autoRefreshEnabled
-      ? {
-          label: t("statusBar.watcherPaused"),
-          tone: "warning" as SemanticTone,
-          icon: "PauseCircle",
-        }
-      : {
-          label: t("statusBar.watcherOff"),
-          tone: "neutral" as SemanticTone,
-          icon: "Clock",
-        };
-
-  // Context-aware primary CTA label
   const primaryButton = (() => {
     if (applying) {
       return {
@@ -682,9 +591,11 @@ function ReadySettingsView({
     }
     if (mode === "active" && dirtyCount === 0) {
       return {
-        label: refreshing ? t("actions.refreshing") : t("actions.refreshCatalog"),
-        icon: "RefreshCw",
-        onPress: onRefresh,
+        label: testing ? t("actions.testing") : t("actions.testConnection"),
+        icon: "PlugZap",
+        onPress: () => {
+          void handlePreflight();
+        },
         variant: "primary" as const,
       };
     }
@@ -717,8 +628,6 @@ function ReadySettingsView({
       ? `${baseHint}\n${t("fields.resolvedDefault", { path: resolvedPath })}`
       : baseHint;
 
-  const currentIntervalNumber = Number(draft.refreshIntervalSeconds.trim());
-
   return (
     <View style={{ gap: layout.compact ? 20 : 24, padding, backgroundColor: theme.colors.surface0 }}>
       {/* 1. Operational Status Summary */}
@@ -727,9 +636,9 @@ function ReadySettingsView({
         trailing={
           <StatusPill
             theme={theme}
-            label={watcherBadge.label}
-            tone={watcherBadge.tone}
-            icon={watcherBadge.icon}
+            label={t("statusBar.runtimeBadge")}
+            tone={mode === "active" ? "success" : "neutral"}
+            icon="Cpu"
           />
         }
       >
@@ -832,46 +741,30 @@ function ReadySettingsView({
               >
                 <View style={{ minWidth: 110, gap: 2 }}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("statusBar.modelsMetric")}
+                    {t("statusBar.providerMetric")}
                   </Text>
                   <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                    {status.catalog
-                      ? t("statusBar.modelsCount", { count: status.catalog.modelCount })
-                      : t("statusBar.modelsNone")}
+                    {status.targetProvider}
                   </Text>
                 </View>
 
-                <View style={{ minWidth: 140, flex: layout.compact ? undefined : 1, gap: 2 }}>
+                <View style={{ minWidth: 110, gap: 2 }}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("statusBar.defaultModelMetric")}
+                    {t("statusBar.runtimeMetric")}
                   </Text>
-                  <Text
-                    style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}
-                    numberOfLines={1}
-                  >
-                    {status.catalog?.defaultModel ?? t("statusBar.defaultNone")}
+                  <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                    {status.resolvedPaths.platform}
                   </Text>
                 </View>
 
-                <View style={{ minWidth: 135, gap: 2 }}>
+                <View style={{ minWidth: 120, flex: layout.compact ? undefined : 1, gap: 2 }}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("statusBar.lastRefreshMetric")}
+                    {t("statusBar.agyVersionMetric")}
                   </Text>
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                    {formatTimestamp(status.lastRefreshedAt, t("statusBar.neverRefreshed"))}
+                  <Text style={{ color: theme.colors.foreground, fontSize: 13 }} numberOfLines={1}>
+                    {status.agyVersion ?? t("statusBar.agyVersionUnknown")}
                   </Text>
                 </View>
-
-                {status.agyVersion ? (
-                  <View style={{ minWidth: 80, gap: 2 }}>
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                      {t("statusBar.agyVersionMetric")}
-                    </Text>
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                      {status.agyVersion}
-                    </Text>
-                  </View>
-                ) : null}
               </View>
             ) : null}
 
@@ -885,26 +778,27 @@ function ReadySettingsView({
                 disabled={busy}
                 onPress={primaryButton.onPress}
               />
-              <ActionButton
-                theme={theme}
-                label={testing ? t("actions.testing") : t("actions.testConnection")}
-                icon="PlugZap"
-                variant="secondary"
-                disabled={busy}
-                onPress={() => {
-                  void handlePreflight();
-                }}
-              />
-              {mode === "active" && dirtyCount > 0 ? (
+              {mode === "active" && dirtyCount === 0 ? (
                 <ActionButton
                   theme={theme}
-                  label={refreshing ? t("actions.refreshing") : t("actions.refreshCatalog")}
+                  label={t("actions.reapply")}
                   icon="RefreshCw"
-                  variant="ghost"
+                  variant="secondary"
                   disabled={busy}
-                  onPress={onRefresh}
+                  onPress={handlePrimaryApplyRequest}
                 />
-              ) : null}
+              ) : (
+                <ActionButton
+                  theme={theme}
+                  label={testing ? t("actions.testing") : t("actions.testConnection")}
+                  icon="PlugZap"
+                  variant="secondary"
+                  disabled={busy}
+                  onPress={() => {
+                    void handlePreflight();
+                  }}
+                />
+              )}
               {mode === "external_override" ? (
                 <ActionButton
                   theme={theme}
@@ -1018,6 +912,16 @@ function ReadySettingsView({
             ) : null}
 
             {/* Contextual alert notices */}
+            {status?.staticModelsOverride ? (
+              <InlineNotice
+                theme={theme}
+                tone="warning"
+                icon="AlertTriangle"
+                title={t("notices.staticModelsTitle")}
+                detail={t("notices.staticModelsDetail")}
+              />
+            ) : null}
+
             {status?.stateCorrupt ? (
               <InlineNotice
                 theme={theme}
@@ -1132,6 +1036,14 @@ function ReadySettingsView({
                     copiedMessage={t("statusBar.copied")}
                     copyFailedMessage={t("statusBar.copyFailed")}
                   />
+                  <CommandSnippetRow
+                    theme={theme}
+                    label={t("statusBar.searchPolicyPath")}
+                    value={status.searchPolicyPath}
+                    copyLabel={t("statusBar.copy")}
+                    copiedMessage={t("statusBar.copied")}
+                    copyFailedMessage={t("statusBar.copyFailed")}
+                  />
                 </View>
               ) : null}
             </>
@@ -1145,23 +1057,17 @@ function ReadySettingsView({
           theme={theme}
           result={preflightResult}
           title={t("preflight.title")}
-          summaryText={
-            preflightResult.ok ? t("preflight.passed") : t("preflight.failed")
-          }
-          sourceNote={
-            preflightUsedDraft ? t("preflight.draftNote") : t("preflight.savedNote")
-          }
+          summaryText={preflightResult.ok ? t("preflight.passed") : t("preflight.failed")}
+          sourceNote={preflightUsedDraft ? t("preflight.draftNote") : t("preflight.savedNote")}
           stepLabels={{
             config: t("preflight.stepConfig"),
             files: t("preflight.stepFiles"),
             runtime: t("preflight.stepRuntime"),
-            catalog: t("preflight.stepCatalog"),
+            gateway: t("preflight.stepGateway"),
           }}
           recheckLabel={t("preflight.recheck")}
           dismissLabel={t("preflight.dismiss")}
-          applyLabel={
-            dirtyCount > 0 || mode !== "active" ? t("preflight.applyNow") : undefined
-          }
+          applyLabel={dirtyCount > 0 || mode !== "active" ? t("preflight.applyNow") : undefined}
           busy={busy}
           onRecheck={() => {
             void handlePreflight();
@@ -1248,92 +1154,16 @@ function ReadySettingsView({
           </SettingsCard>
         </SettingsSection>
 
-        {/* 5. Background Catalog Auto-Refresh */}
-        <SettingsSection title={t("sections.autoRefresh")}>
-          <SettingsCard>
-            <SettingsSwitch
-              label={t("fields.autoRefreshLabel")}
-              hint={
-                status?.managed
-                  ? t("fields.autoRefreshHintActive")
-                  : t("fields.autoRefreshHintInactive")
-              }
-              value={autoRefresh}
-              onValueChange={setAutoRefresh}
-              disabled={busy}
-            />
-            {autoRefresh ? (
-              <>
-                <View
-                  style={{
-                    paddingHorizontal: 14,
-                    paddingTop: 10,
-                    paddingBottom: 4,
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {t("fields.presetsLabel")}
-                  </Text>
-                  {REFRESH_PRESETS.map((seconds) => {
-                    const selected = currentIntervalNumber === seconds;
-                    return (
-                      <Pressable
-                        key={seconds}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected, disabled: busy }}
-                        disabled={busy}
-                        onPress={() => {
-                          const text = String(seconds);
-                          updateField("refreshIntervalSeconds", text);
-                          intervalInputRef.current?.replaceText(text);
-                        }}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
-                          borderRadius: 999,
-                          borderWidth: 1,
-                          borderColor: selected ? theme.colors.accent : theme.colors.border,
-                          backgroundColor: selected
-                            ? theme.colors.accent
-                            : theme.colors.surface0,
-                          opacity: busy ? 0.45 : pressed ? 0.75 : 1,
-                        })}
-                      >
-                        <Text
-                          style={{
-                            color: selected
-                              ? theme.colors.accentForeground
-                              : theme.colors.foreground,
-                            fontSize: 12,
-                            fontWeight: selected ? "600" : "500",
-                          }}
-                        >
-                          {seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60}m` : `${seconds}s`}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-                <SettingsInput
-                  ref={intervalInputRef}
-                  label={t("fields.refreshIntervalLabel")}
-                  placeholder="60"
-                  hint={t("fields.refreshIntervalHint")}
-                  initialValue={draft.refreshIntervalSeconds}
-                  onChangeText={(text: string) => updateField("refreshIntervalSeconds", text)}
-                  disabled={busy}
-                  error={fieldErrors.refreshIntervalSeconds}
-                />
-              </>
-            ) : null}
-          </SettingsCard>
-        </SettingsSection>
+        {/* Model catalog delegation hint */}
+        <InlineNotice
+          theme={theme}
+          tone="accent"
+          icon="Info"
+          title={t("notices.modelSyncHintTitle")}
+          detail={t("notices.modelSyncHintDetail")}
+        />
 
-        {/* 6. Collapsible Advanced Paths & Timeouts */}
+        {/* 5. Collapsible Advanced Paths & Timeouts */}
         <SettingsSection title={t("sections.advanced")}>
           <SettingsCard>
             <CollapsibleToggleHeader
@@ -1369,13 +1199,13 @@ function ReadySettingsView({
                   error={fieldErrors.agyBinary}
                 />
                 <SettingsInput
-                  label={t("fields.pythonBinaryLabel")}
-                  placeholder={t("fields.pythonBinaryPlaceholder")}
-                  hint={pathHint(t("fields.pythonBinaryHint"), defaultPaths?.pythonBinary)}
-                  initialValue={draft.pythonBinary}
-                  onChangeText={(text: string) => updateField("pythonBinary", text)}
+                  label={t("fields.nodeBinaryLabel")}
+                  placeholder={t("fields.nodeBinaryPlaceholder")}
+                  hint={pathHint(t("fields.nodeBinaryHint"), defaultPaths?.nodeBinary)}
+                  initialValue={draft.nodeBinary}
+                  onChangeText={(text: string) => updateField("nodeBinary", text)}
                   disabled={busy}
-                  error={fieldErrors.pythonBinary}
+                  error={fieldErrors.nodeBinary}
                 />
                 <SettingsInput
                   label={t("fields.profileDirLabel")}
@@ -1419,16 +1249,54 @@ function ReadySettingsView({
         </SettingsSection>
       </View>
 
-      {/* 7. Model Catalog Browser */}
-      {status?.catalog && status.catalog.models.length > 0 ? (
-        <ModelCatalogSection
-          theme={theme}
-          compact={layout.compact}
-          catalog={status.catalog}
-        />
+      {/* 6. Optional PreToolUse Web Search Hook Guidance (D3) */}
+      {status ? (
+        <SettingsSection title={t("sections.searchHook")}>
+          <SettingsCard>
+            <CollapsibleToggleHeader
+              theme={theme}
+              title={t("searchHook.toggleTitle")}
+              summary={t("searchHook.toggleSummary")}
+              expanded={searchHookOpen}
+              onToggle={() => setSearchHookOpen((open) => !open)}
+            />
+            {searchHookOpen ? (
+              <>
+                <RowDivider theme={theme} />
+                <View style={{ padding: 14, gap: 10 }}>
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                      lineHeight: 18,
+                    }}
+                  >
+                    {t("searchHook.description")}
+                  </Text>
+                  <CommandSnippetRow
+                    theme={theme}
+                    label={t("searchHook.scriptPathLabel")}
+                    value={status.searchPolicyPath}
+                    copyLabel={t("statusBar.copy")}
+                    copiedMessage={t("statusBar.copied")}
+                    copyFailedMessage={t("statusBar.copyFailed")}
+                  />
+                  <CommandSnippetRow
+                    theme={theme}
+                    label={t("searchHook.installCommandLabel")}
+                    value={buildSearchHookInstallCommand(status)}
+                    copyLabel={t("statusBar.copy")}
+                    copiedMessage={t("statusBar.copied")}
+                    copyFailedMessage={t("statusBar.copyFailed")}
+                  />
+                </View>
+              </>
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
       ) : null}
 
-      {/* 8. Recovery & Reset (inline two-step confirmations for safe rollbacks) */}
+      {/* 7. Recovery & Reset (inline two-step confirmations for safe rollbacks) */}
       <SettingsSection title={t("sections.recovery")}>
         <SettingsCard>
           {mode === "external_override" || status?.stateCorrupt ? (

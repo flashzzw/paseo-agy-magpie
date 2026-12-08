@@ -22,23 +22,6 @@ export const managementModeSchema = z.enum([
 ]);
 export type ManagementMode = z.output<typeof managementModeSchema>;
 
-export const catalogModelSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  levels: z.array(z.string()),
-});
-export type CatalogModel = z.output<typeof catalogModelSchema>;
-
-export const catalogSummarySchema = z.object({
-  checkedAt: z.string(),
-  defaultModel: z.string().nullable(),
-  defaultLevel: z.string().nullable(),
-  modelCount: z.number().int().nonnegative(),
-  models: z.array(z.string()),
-  modelDetails: z.array(catalogModelSchema).optional(),
-});
-export type CatalogSummary = z.output<typeof catalogSummarySchema>;
-
 export const backupSummarySchema = z.object({
   capturedAt: z.string(),
   hadEntry: z.boolean(),
@@ -51,8 +34,9 @@ export const resolvedPathsSchema = z.object({
   keyFile: z.string(),
   settingsFile: z.string(),
   agyBinary: z.string(),
-  pythonBinary: z.string(),
+  nodeBinary: z.string(),
   profileDir: z.string(),
+  hooksFile: z.string(),
 });
 export type ResolvedPaths = z.output<typeof resolvedPathsSchema>;
 
@@ -62,28 +46,35 @@ export const statusSchema = z.object({
   managed: z.boolean(),
   canRestore: z.boolean(),
   stateCorrupt: z.boolean(),
-  watcherActive: z.boolean(),
+  staticModelsOverride: z.boolean(),
   agyVersion: z.string().nullable(),
   currentCommand: z.array(z.string()).nullable(),
   desiredCommand: z.array(z.string()).nullable(),
   adapterConfigPath: z.string(),
+  searchPolicyPath: z.string(),
   resolvedPaths: resolvedPathsSchema,
   defaultPaths: resolvedPathsSchema,
   backup: backupSummarySchema.nullable(),
-  autoRefreshEnabled: z.boolean(),
-  refreshIntervalSeconds: z.number().int().positive(),
-  catalog: catalogSummarySchema.nullable(),
-  lastRefreshedAt: z.string().nullable(),
   lastError: z.string().nullable(),
   settingsError: z.string().nullable(),
 });
 export type ManagerStatus = z.output<typeof statusSchema>;
 
+export const gatewayCheckSummarySchema = z.object({
+  checkedAt: z.string(),
+  localModelCount: z.number().int().nonnegative(),
+  remoteModelCount: z.number().int().nonnegative(),
+  matchedModelCount: z.number().int().nonnegative(),
+  defaultModel: z.string().nullable(),
+  defaultLevel: z.string().nullable(),
+});
+export type GatewayCheckSummary = z.output<typeof gatewayCheckSummarySchema>;
+
 export const preflightStepStatusSchema = z.enum(["pass", "fail", "skip"]);
 export type PreflightStepStatus = z.output<typeof preflightStepStatusSchema>;
 
 export const preflightStepSchema = z.object({
-  id: z.enum(["config", "files", "runtime", "catalog"]),
+  id: z.enum(["config", "files", "runtime", "gateway"]),
   status: preflightStepStatusSchema,
   summary: z.string(),
   detail: z.string().nullable(),
@@ -101,7 +92,7 @@ export const preflightOutputSchema = z.object({
   ok: z.boolean(),
   checkedAt: z.string(),
   agyVersion: z.string().nullable(),
-  catalog: catalogSummarySchema.nullable(),
+  gateway: gatewayCheckSummarySchema.nullable(),
   steps: z.array(preflightStepSchema),
 });
 export type PreflightResult = z.output<typeof preflightOutputSchema>;
@@ -143,12 +134,6 @@ export const applyRpc = defineRpc({
 export const restoreRpc = defineRpc({
   name: "agy-magpie.restore",
   input: restoreInputSchema,
-  output: statusSchema,
-});
-
-export const refreshRpc = defineRpc({
-  name: "agy-magpie.refresh",
-  input: z.object({}).strict(),
   output: statusSchema,
 });
 

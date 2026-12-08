@@ -1,13 +1,12 @@
 {
   "id": "agy-magpie",
   "name": "Antigravity · Magpie",
-  "description": "Manage Paseo's built-in Antigravity provider through a Magpie model gateway, with automatic catalog refresh and one-click restore.",
+  "description": "Manage Paseo's built-in Antigravity provider through a Magpie model gateway using a zero-dependency Node 24 ACP adapter, with one-click restore.",
   "translations": {
     "zh-CN": {
       "name": "Antigravity · Magpie",
-      "description": "托管 Paseo 内置 Antigravity 接入 Magpie 模型网关，内置目录自动刷新并支持一键还原。"
+      "description": "使用零依赖纯 Node 24 ACP 适配器托管 Paseo 内置 Antigravity 接入 Magpie 模型网关，支持一键还原。"
     }
   },
-  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
   "requirements": { "paseo": ">=0.18.2" }
 }

@@ -10,24 +10,31 @@ export function createPluginPaths(home: string) {
     home,
     root,
     runtimeDir,
+    packageJsonPath: join(root, "package.json"),
+    launcherPath: join(root, "launch.ts"),
+    searchPolicyPath: join(root, "search-policy.ts"),
     adapterConfigPath: join(root, "adapter.json"),
     statePath: join(root, "state.json"),
     runtimeEntryDir,
-    launcherFor: (digest: string) => join(runtimeEntryDir(digest), "launch.py"),
+    runtimeLauncherFor: (digest: string) => join(runtimeEntryDir(digest), "launch.ts"),
     preflightConfigPath: (id: string) => join(root, `preflight.${id}.json`),
   });
 }
 
 export type PluginPaths = ReturnType<typeof createPluginPaths>;
 
-export function buildManagedCommand(pythonBinary: string, launcher: string, adapterConfigPath: string): string[] {
-  return [pythonBinary, launcher, "--config", adapterConfigPath, "acp"];
+export function buildManagedCommand(nodeBinary: string, launcher: string, adapterConfigPath: string): string[] {
+  return [nodeBinary, launcher, "--config", adapterConfigPath, "acp"];
 }
 
 export function commandsEqual(left: readonly string[] | null, right: readonly string[] | null): boolean {
   if (left === right) return true;
-  return left !== null && right !== null && left.length === right.length &&
-    left.every((argument, index) => argument === right[index]);
+  return (
+    left !== null &&
+    right !== null &&
+    left.length === right.length &&
+    left.every((argument, index) => argument === right[index])
+  );
 }
 
 function normalizedPath(path: string): string {
@@ -35,13 +42,26 @@ function normalizedPath(path: string): string {
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
+/**
+ * Recognizes commands managed by this plugin, including:
+ * - v0.3.0+ stable Node 24 shim (`<root>/launch.ts`)
+ * - versioned Node 24 runtime paths (`<root>/runtime/<digest>/launch.ts`)
+ * - legacy v0.2.0 Python runtime paths (`<root>/runtime/<digest>/launch.py`)
+ */
 export function isOwnManagedCommand(command: readonly string[] | null, paths: PluginPaths): boolean {
   if (command?.length !== 5) return false;
-  const [python, launcher, configFlag, configPath, mode] = command;
-  if (!python || !launcher || configFlag !== "--config" || !configPath || mode !== "acp") return false;
+  const [binary, launcher, configFlag, configPath, mode] = command;
+  if (!binary || !launcher || configFlag !== "--config" || !configPath || mode !== "acp") return false;
+  if (normalizedPath(configPath) !== normalizedPath(paths.adapterConfigPath)) return false;
 
   const normLauncher = normalizedPath(launcher);
-  return basename(normLauncher) === "launch.py" &&
-    dirname(dirname(normLauncher)) === normalizedPath(paths.runtimeDir) &&
-    normalizedPath(configPath) === normalizedPath(paths.adapterConfigPath);
+  if (normLauncher === normalizedPath(paths.launcherPath)) {
+    return true;
+  }
+
+  const fileName = basename(normLauncher);
+  return (
+    (fileName === "launch.ts" || fileName === "launch.py") &&
+    dirname(dirname(normLauncher)) === normalizedPath(paths.runtimeDir)
+  );
 }

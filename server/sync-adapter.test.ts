@@ -14,19 +14,21 @@ describe("sync-adapter", () => {
     expect(committed).toBe(generated);
   });
 
-  it("bundled adapter includes the launcher, package modules and hook script", async () => {
+  it("bundled adapter includes every pure Node 24 TypeScript module and excludes tests", async () => {
     const source: string = await generateAdapterSource();
     for (const key of [
-      "launch.py",
-      "search_policy.py",
-      "agy_magpie/__init__.py",
-      "agy_magpie/acp.py",
-      "agy_magpie/catalog.py",
-      "agy_magpie/gemini.py",
-      "agy_magpie/proxy.py",
+      "acp.ts",
+      "catalog.ts",
+      "config.ts",
+      "gemini.ts",
+      "launch.ts",
+      "proxy.ts",
+      "search-policy.ts",
     ]) {
       expect(source).toContain(JSON.stringify(key));
     }
     expect(source).not.toContain("tests/");
+    expect(source).not.toContain(".test.ts");
+    expect(source).not.toContain(".py");
   });
 });

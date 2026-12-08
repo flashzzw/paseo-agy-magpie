@@ -2,18 +2,20 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
-import { backupSummarySchema, catalogSummarySchema } from "../shared/rpc";
+import { backupSummarySchema } from "../shared/rpc";
 import { sanitizeErrorMessage } from "./error-utils";
 
+/**
+ * Persisted management state. Uses default Zod object stripping so legacy v0.2.0
+ * catalog fields (`lastCatalogHash`, `lastCatalogSummary`, `lastRefreshedAt`)
+ * are cleanly discarded on read and omitted on subsequent writes.
+ */
 export const managerStateSchema = z.object({
   version: z.literal(1),
   managed: z.boolean(),
   agyVersion: z.string().nullable().default(null),
   backup: backupSummarySchema.nullable(),
-  lastCatalogHash: z.string().min(1).nullable(),
-  lastCatalogSummary: catalogSummarySchema.nullable(),
-  lastRefreshedAt: z.string().nullable(),
-  lastError: z.string().nullable(),
+  lastError: z.string().nullable().default(null),
 });
 
 export type ManagerState = z.output<typeof managerStateSchema>;
@@ -24,9 +26,6 @@ export function emptyState(): ManagerState {
     managed: false,
     agyVersion: null,
     backup: null,
-    lastCatalogHash: null,
-    lastCatalogSummary: null,
-    lastRefreshedAt: null,
     lastError: null,
   };
 }
@@ -42,7 +41,11 @@ export interface StateStore {
 }
 
 export class FileStateStore implements StateStore {
-  constructor(private readonly filePath: string) {}
+  private readonly filePath: string;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
 
   read(): StateReadResult {
     let raw: string;

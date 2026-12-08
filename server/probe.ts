@@ -1,35 +1,32 @@
-import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { CatalogSummary } from "../shared/rpc";
+import type { GatewayCheckSummary } from "../shared/rpc";
 import type { AdapterConfig } from "./config";
 import { sanitizeErrorMessage } from "./error-utils";
 
 const VERSION_TIMEOUT_MS = 15_000;
-const CATALOG_TIMEOUT_MS = 30_000;
-const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const GATEWAY_CHECK_TIMEOUT_MS = 30_000;
+const MAX_CHECK_BYTES = 1024 * 1024;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 
-const rawCatalogSchema = z.object({
-  models: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1).optional(),
-    levels: z.array(z.string()).optional(),
-  })).min(1),
-  default_model: z.string().min(1),
-  default_level: z.string().min(1),
+const rawGatewayCheckSchema = z.object({
+  localModelCount: z.number().int().nonnegative(),
+  remoteModelCount: z.number().int().nonnegative(),
+  matchedModelCount: z.number().int().nonnegative(),
+  defaultModel: z.string().min(1).nullable(),
+  defaultLevel: z.string().min(1).nullable(),
 });
-
-export interface CatalogProbeResult {
-  hash: string;
-  summary: CatalogSummary;
-}
 
 export interface AdapterProbe {
   checkVersion(config: AdapterConfig, launcher: string, configPath: string, signal?: AbortSignal): Promise<string>;
-  readCatalog(config: AdapterConfig, launcher: string, configPath: string, signal?: AbortSignal): Promise<CatalogProbeResult>;
+  checkGateway(
+    config: AdapterConfig,
+    launcher: string,
+    configPath: string,
+    signal?: AbortSignal,
+  ): Promise<GatewayCheckSummary>;
 }
 
 export function checkAdapterFiles(config: Pick<AdapterConfig, "keyFile" | "settingsFile">, baseDir?: string): void {
@@ -61,21 +58,21 @@ export function checkAdapterFiles(config: Pick<AdapterConfig, "keyFile" | "setti
   }
 }
 
-function parseCatalogJson(text: string): z.output<typeof rawCatalogSchema> | undefined {
+function parseGatewayJson(text: string): z.output<typeof rawGatewayCheckSchema> | undefined {
   try {
-    const parsed = rawCatalogSchema.safeParse(JSON.parse(text));
+    const parsed = rawGatewayCheckSchema.safeParse(JSON.parse(text));
     return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
 }
 
-function catalogJson(stdout: string): z.output<typeof rawCatalogSchema> | undefined {
-  const whole = parseCatalogJson(stdout);
+function extractGatewayJson(stdout: string): z.output<typeof rawGatewayCheckSchema> | undefined {
+  const whole = parseGatewayJson(stdout);
   if (whole) return whole;
   for (const line of stdout.split(/\r?\n/).reverse()) {
     if (!line.trimStart().startsWith("{")) continue;
-    const parsed = parseCatalogJson(line);
+    const parsed = parseGatewayJson(line);
     if (parsed) return parsed;
   }
   return undefined;
@@ -90,45 +87,34 @@ export function createAdapterProbe(): AdapterProbe {
     async checkVersion(config, launcher, configPath, signal) {
       try {
         const { stdout, stderr } = await execCommand(
-          config.pythonBinary,
+          config.nodeBinary,
           [launcher, "--config", configPath, "--version"],
           { timeout: VERSION_TIMEOUT_MS, maxBuffer: 65_536, signal },
         );
         return sanitizeErrorMessage(firstNonblankLine(stdout) ?? firstNonblankLine(stderr) ?? "ok");
       } catch (error) {
-        throw new Error(`AGY 启动检查失败：${sanitizeErrorMessage(error, "无法执行 python 或 agy")}`);
+        throw new Error(`Node / AGY 启动检查失败：${sanitizeErrorMessage(error, "无法执行 node 或 agy")}`);
       }
     },
 
-    async readCatalog(config, launcher, configPath, signal) {
+    async checkGateway(config, launcher, configPath, signal) {
       let stdout: string;
       try {
         ({ stdout } = await execCommand(
-          config.pythonBinary,
-          [launcher, "--config", configPath, "--catalog-json"],
-          { timeout: CATALOG_TIMEOUT_MS, maxBuffer: MAX_CATALOG_BYTES, signal },
+          config.nodeBinary,
+          [launcher, "--config", configPath, "--check-gateway"],
+          { timeout: GATEWAY_CHECK_TIMEOUT_MS, maxBuffer: MAX_CHECK_BYTES, signal },
         ));
       } catch (error) {
-        throw new Error(`读取 Magpie 模型目录失败：${sanitizeErrorMessage(error, "适配器返回错误")}`);
+        throw new Error(`Magpie 网关连通性检查失败：${sanitizeErrorMessage(error, "适配器返回错误")}`);
       }
 
-      const parsed = catalogJson(stdout);
-      if (!parsed) throw new Error("读取 Magpie 模型目录失败：适配器输出不是有效的目录 JSON");
+      const parsed = extractGatewayJson(stdout);
+      if (!parsed) throw new Error("Magpie 网关连通性检查失败：适配器输出不是有效的诊断 JSON");
 
-      const modelDetails = parsed.models.map((model) => ({
-        id: model.id,
-        name: model.name ?? model.id,
-        levels: model.levels ?? [],
-      }));
-      const catalog = { defaultModel: parsed.default_model, defaultLevel: parsed.default_level, modelDetails };
       return {
-        hash: createHash("sha256").update(JSON.stringify(catalog)).digest("hex"),
-        summary: {
-          ...catalog,
-          checkedAt: new Date().toISOString(),
-          modelCount: modelDetails.length,
-          models: modelDetails.map((model) => model.id),
-        },
+        checkedAt: new Date().toISOString(),
+        ...parsed,
       };
     },
   };

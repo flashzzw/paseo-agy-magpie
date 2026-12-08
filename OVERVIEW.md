@@ -1,39 +1,43 @@
 # Antigravity · Magpie
 
-Manages Paseo's built-in Antigravity provider so `agy acp` runs against a Magpie model gateway, keeps the model catalog synchronized in the background, and lets you restore the original Antigravity configuration in one click.
+Run Paseo's built-in Antigravity provider through a Magpie gateway using a pure Node 24 TypeScript ACP adapter. The plugin manages takeover and restore of the provider command, preserving existing Antigravity sessions and built-in provider behavior. It has no production dependencies or installation build step.
 
 ## How it works
 
-The plugin bundles a Python ACP adapter and materializes it under Paseo's private plugin data directory (`plugin-data/agy-magpie/`). When you apply settings, the plugin validates the configured Python and Antigravity CLI executables, backs up the existing `agents.providers.antigravity.command` override (if any), writes `adapter.json` with owner-only permissions, and updates `agents.providers.antigravity.command` through Paseo's configuration API without touching unrelated provider fields.
+The plugin materializes its adapter under `plugin-data/agy-magpie/` in the Paseo data directory. Applying management checks the Node/AGY launch command, saves the original command once, writes the adapter configuration, updates only `agents.providers.antigravity.command`, and triggers one provider discovery refresh.
 
-While managed mode is active, Paseo continues to run its built-in Antigravity provider—preserving existing Antigravity sessions, built-in tool call mapping, launch wraps, and session environment variables. Behind the scenes, the adapter queries Magpie's `/v1/models` endpoint, intersects it with the models enabled for AGY in `magpie-settings.json`, keeps full routed model IDs and reasoning levels, sends local SSE heartbeats while the gateway is slow, forwards upstream errors, cancels upstream requests when a turn stops, and merges `magpie-web-search` into ACP MCP servers.
+ACP startup reads the model catalog exclusively from local `magpie-settings.json`; it does not contact `/v1/models`. Magpie's `customModelsConfig.customModels` supplies full model IDs, labels, and thinking presets. Local configuration and the key file must remain valid; generation still requires an available gateway.
 
-When background auto-refresh is enabled, the plugin periodically probes the adapter's catalog snapshot and calls Paseo's local daemon API to refresh the built-in `antigravity` provider whenever the snapshot changes or a prior refresh needs retry.
+The protocol bridge handles Gemini contents cleanup, per-turn thinking levels, SSE heartbeats, SSE/JSON responses, upstream errors and cancellation, profile isolation, and merging the existing `magpie-web-search` MCP entry into ACP sessions. Non-streaming conversion belongs to the Magpie gateway.
+
+Model browsing, file watching, and discovery refresh scheduling belong to Paseo / Model Sync. This plugin does not poll catalogs or write `providers.antigravity.models`. If a nonempty static override is detected, Settings directs you to clear it in Model Sync.
 
 ## Setup
 
-- Paseo 0.18.2 or newer, with `npm` available on the daemon host for preparation dependencies (`@getpaseo/client` and `ws`).
-- The Antigravity CLI, able to run `agy acp`.
-- Python 3.10 or newer on the host (standard library only).
-- A reachable Magpie gateway and its `/v1/models` endpoint.
-- A Magpie gateway key stored in a local file; the plugin stores only the file path.
-- An AGY `magpie-settings.json` listing the models to expose.
+- Paseo 0.18.2 or newer and a Node 24+ adapter runtime; no host npm installation step or Python runtime is required.
+- Antigravity CLI with `agy acp` support.
+- A Magpie gateway, a local token file, and `magpie-settings.json` with `magpie/<model ID>` base entries and optional thinking aliases.
+- Optionally, `paseo-model-sync` v0.5.0+ for centralized model catalog management.
 
-In **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl` and adjust optional paths (`keyFile`, `settingsFile`, `agyBinary`, `pythonBinary`, `profileDir`, `appDataDir`), timeouts, and auto-refresh interval. Empty path values show and fall back to the resolved host platform defaults. Use **Test connection** to run a four-step preflight check against your draft or saved configuration without changing `adapter.json`, apply management when ready, or restore the backed-up command, built-in default, or abandon management at any time. Command Center shortcuts are also available to open settings or refresh the model catalog.
+Open **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl`, and check optional file paths, `nodeBinary`, profile settings, and timeouts. Empty `nodeBinary` uses the daemon's Node executable. **Test connection** checks configuration, local files, Node/AGY startup, and gateway authentication against a temporary configuration. Its model match counts are diagnostics and do not filter the startup catalog.
 
-## Capabilities and data access
+Apply management when ready. The recovery controls restore the original command, restore the built-in default, or abandon management while keeping the current command. External command changes require an explicit choice before takeover. Command Center provides a shortcut to Settings.
 
-- Modifies `agents.providers.antigravity.command` only when you explicitly apply managed mode, or when updating its own materialized adapter path after a plugin upgrade. External edits to `antigravity.command` are detected and are not overwritten automatically.
-- One-click restore reverts `antigravity.command` to the captured pre-plugin command (or removes the override so Paseo runs its default `agy acp`) while preserving other `antigravity` settings and metadata generation entries.
-- Background refresh connects only to the local Paseo daemon identified by `PASEO_HOME/paseo.pid` and `local-credential`, verifying the daemon's `serverId`.
-- Prompts and tool results from Antigravity sessions are sent to the configured Magpie gateway URL; the plugin sends nothing to other remote hosts.
-- The gateway key is read from `keyFile` at request time and is never written into plugin settings, `state.json`, source files, or error messages.
-- Generated adapter configuration (`adapter.json`) and management state (`state.json`) are stored under `plugin-data/agy-magpie/` with owner-only (`0600`) permissions.
+## Upgrades and search
 
-## Limitations
+Stable `launch.ts` and `search-policy.ts` entrypoints forward to a content-addressed runtime. Plugin upgrades atomically update these shims without rewriting Paseo configuration in the background. One historical TypeScript runtime is retained alongside the current version. Legacy Python runtimes are not automatically pruned, preserving command and hook paths that have not yet migrated. Saved settings sync the local `adapter.json`; changing the Node executable requires reapplying the command.
 
-- Removing the plugin does not automatically revert `agents.providers.antigravity.command` because daemon restarts and plugin reloads share the same cleanup lifecycle; use the Restore action before removing the plugin.
-- Availability, quota, and billing depend on your Magpie gateway operator.
-- Verified against Paseo 0.18.2 and a current Antigravity CLI; future CLI updates may change streaming error formats or heartbeat behavior.
+v0.2 settings migrate to the Node runtime and discard obsolete Python and catalog polling settings. Existing managed Python launcher paths are recognized as outdated; reapply management to switch to the stable Node entrypoint while preserving the backup.
 
-Development commands and manual deployment instructions are documented in the README.
+Settings also shows a stable search hook path and a copyable `--install` command based on the saved profile. Custom profiles use `<profileDir>/config/hooks.json`, independently of `appDataDir`; default profiles use the resolved host location. Save profile changes before copying the command. Run it on the host, using PowerShell on Windows, only if you want to deny built-in `search_web` and direct the agent to Magpie's `web_search`. Hook installation is manual and preserves other entries; old Python hooks need reinstallation.
+
+## Data access and limits
+
+- Configuration mutations use Paseo's injected API. The plugin does not open a separate daemon connection or read `local-credential`.
+- The gateway token is loaded from `keyFile` by each adapter or preflight process; plugin settings store only its path. Restart the adapter to use a changed key.
+- Adapter configuration and management state are written with `0600` file mode; Windows access follows filesystem ACLs.
+- Model requests go to the configured Magpie gateway; search uses the configured MCP server.
+- Restore the desired provider command before uninstalling. Plugin cleanup does not automatically revert it, and abandoning management keeps the current command.
+- Gateway availability and quota remain external requirements. Local fixture tests do not replace live AGY/gateway integration checks or Windows host validation.
+
+See the README for configuration defaults, the local model format, manual adapter commands, development checks, and the optional `adapter/tests/smoke-agy.ts` test against a real AGY executable and a local simulated gateway. These checks do not install, reload, or publish the plugin.
