@@ -29,8 +29,12 @@ export async function generateAdapterSource() {
   await collect(adapterDir, adapterDir, files);
   const sorted = {};
   for (const key of Object.keys(files).sort()) sorted[key] = files[key];
+  // The plugin needs the same path lookup as the standalone adapter. Paseo only
+  // compiles imports from its runtime directories, so include the helper here.
   return (
     HEADER +
+    files["mcp-root.ts"] +
+    "\n" +
     "export const adapterFiles: Readonly<Record<string, string>> = " +
     JSON.stringify(sorted, null, 2) +
     ";\n"

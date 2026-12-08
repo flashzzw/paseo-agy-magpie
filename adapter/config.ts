@@ -2,50 +2,17 @@
  * Load the host adapter configuration (`adapter.json`) and its Magpie gateway key file.
  * Pure Node 24 TypeScript with zero third-party dependencies.
  */
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+
+export { defaultMcpRoot } from "./mcp-root.ts";
 
 const HTTP_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
 const FORBIDDEN_URL_CHAR_RE = /[\s\u0000-\u001f\u007f\\]/;
 const IPV6_AUTHORITY_RE = /^\[([0-9a-fA-F:.]+)\](?::(\d*))?$/;
 const HOST_AUTHORITY_RE = /^([^:/?#[\]<>"{}|^`',;()\\~!$&=*+%]+)(?::(\d*))?$/;
-
-function isFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isDirectory(dirPath: string): boolean {
-  try {
-    return statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-export function defaultMcpRoot(
-  platform: NodeJS.Platform = process.platform,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
-): string {
-  if (platform === "win32") {
-    const userProfile = env.USERPROFILE;
-    const localAppData = env.LOCALAPPDATA;
-    const gemini = userProfile ? join(userProfile, ".gemini") : null;
-    const agy = localAppData ? join(localAppData, "agy") : null;
-    if (gemini && isFile(join(gemini, "config", "mcp_config.json"))) return gemini;
-    if (agy && isFile(join(agy, "config", "mcp_config.json"))) return agy;
-    if (gemini && isDirectory(gemini)) return gemini;
-    if (agy && isDirectory(agy)) return agy;
-    if (gemini) return gemini;
-  }
-  return join(home, ".gemini");
-}
 
 export function stripBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;

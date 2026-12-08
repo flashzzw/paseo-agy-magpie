@@ -42,3 +42,4 @@ With `paseo-model-sync` v0.5.0 (see `paseo-model-sync` ADR-0005), Paseo gained a
 
 - Installing `paseo-agy-magpie` from Git requires neither `npm` nor `python3` on the daemon host—only Paseo (`>=0.18.2`, running Node 24) and `agy`.
 - Adapter modules are type-checked directly by `tsc --noEmit` and tested alongside server code in `vitest`, while still embedded via `server/adapter-source.ts` so bundled plugin execution remains self-contained.
+- The plugin server uses the MCP root lookup exported by `server/adapter-source.ts`. The generator includes the same `adapter/mcp-root.ts` implementation in the standalone runtime and in the server module so Paseo can compile the plugin within its runtime directory boundaries.

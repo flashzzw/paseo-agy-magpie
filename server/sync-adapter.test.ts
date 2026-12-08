@@ -22,6 +22,7 @@ describe("sync-adapter", () => {
       "config.ts",
       "gemini.ts",
       "launch.ts",
+      "mcp-root.ts",
       "proxy.ts",
       "search-policy.ts",
     ]) {

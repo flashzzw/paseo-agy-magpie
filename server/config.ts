@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { ResolvedPaths } from "../shared/rpc";
 import type { AgyMagpieSettings } from "../shared/settings";
 import { validateAppDataDir, validateGatewayUrl } from "../shared/validation";
-import { defaultMcpRoot } from "../adapter/config";
+import { defaultMcpRoot } from "./adapter-source";
 
 type PathSettings = Pick<AgyMagpieSettings, "keyFile" | "settingsFile" | "agyBinary" | "nodeBinary" | "profileDir">;
 
