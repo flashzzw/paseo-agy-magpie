@@ -10,6 +10,8 @@ const VERSION_TIMEOUT_MS = 15_000;
 const GATEWAY_CHECK_TIMEOUT_MS = 30_000;
 const MAX_CHECK_BYTES = 1024 * 1024;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
+export const MIN_NODE_MAJOR = 24;
+const NODE_VERSION_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/;
 
 const rawGatewayCheckSchema = z.object({
   localModelCount: z.number().int().nonnegative(),
@@ -82,14 +84,68 @@ function firstNonblankLine(text: string): string | undefined {
   return text.trim().split(/\r?\n/, 1)[0]?.trim() || undefined;
 }
 
+/**
+ * Strips `ELECTRON_RUN_AS_NODE` (case-insensitively for Windows) so preflight
+ * probes execute in the same environment Paseo uses when launching providers.
+ */
+export function buildProbeEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (key.toUpperCase() === "ELECTRON_RUN_AS_NODE") continue;
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+function parseNodeVersion(output: string | undefined): { version: string; major: number } | null {
+  if (!output) return null;
+  const match = NODE_VERSION_PATTERN.exec(output);
+  if (!match) return null;
+  return { version: match[0], major: Number(match[1]) };
+}
+
+async function assertStandaloneNode24(
+  nodeBinary: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<void> {
+  let stdout: string;
+  let stderr: string;
+  try {
+    ({ stdout, stderr } = await execCommand(nodeBinary, ["--version"], {
+      timeout: VERSION_TIMEOUT_MS,
+      maxBuffer: 65_536,
+      signal,
+      env,
+    }));
+  } catch (error) {
+    throw new Error(`Node / AGY 启动检查失败：无法执行 Node.js（${sanitizeErrorMessage(error, "请检查 nodeBinary 路径")}）`);
+  }
+
+  const reported = firstNonblankLine(stdout) ?? firstNonblankLine(stderr);
+  const parsed = parseNodeVersion(reported);
+  if (!parsed) {
+    throw new Error(
+      `Node / AGY 启动检查失败：指定的 nodeBinary 不是独立的 Node.js 可执行文件（--version 输出：${sanitizeErrorMessage(reported ?? "空")}），请填写独立的 Node.js ${MIN_NODE_MAJOR}+ 路径`,
+    );
+  }
+  if (parsed.major < MIN_NODE_MAJOR) {
+    throw new Error(
+      `Node / AGY 启动检查失败：检测到 Node.js ${parsed.version}，但适配器需要 Node.js ${MIN_NODE_MAJOR} 或更高版本，请在高级设置中指定 Node ${MIN_NODE_MAJOR}+ 路径`,
+    );
+  }
+}
+
 export function createAdapterProbe(): AdapterProbe {
   return {
     async checkVersion(config, launcher, configPath, signal) {
+      const env = buildProbeEnv();
+      await assertStandaloneNode24(config.nodeBinary, env, signal);
       try {
         const { stdout, stderr } = await execCommand(
           config.nodeBinary,
           [launcher, "--config", configPath, "--version"],
-          { timeout: VERSION_TIMEOUT_MS, maxBuffer: 65_536, signal },
+          { timeout: VERSION_TIMEOUT_MS, maxBuffer: 65_536, signal, env },
         );
         return sanitizeErrorMessage(firstNonblankLine(stdout) ?? firstNonblankLine(stderr) ?? "ok");
       } catch (error) {
@@ -103,7 +159,7 @@ export function createAdapterProbe(): AdapterProbe {
         ({ stdout } = await execCommand(
           config.nodeBinary,
           [launcher, "--config", configPath, "--check-gateway"],
-          { timeout: GATEWAY_CHECK_TIMEOUT_MS, maxBuffer: MAX_CHECK_BYTES, signal },
+          { timeout: GATEWAY_CHECK_TIMEOUT_MS, maxBuffer: MAX_CHECK_BYTES, signal, env: buildProbeEnv() },
         ));
       } catch (error) {
         throw new Error(`Magpie 网关连通性检查失败：${sanitizeErrorMessage(error, "适配器返回错误")}`);

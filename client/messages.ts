@@ -158,7 +158,10 @@ export const messages = defineTranslations({
         agyBinaryHint: "Leave blank to use the host platform default.",
         nodeBinaryLabel: "Node.js executable",
         nodeBinaryPlaceholder: "/usr/bin/node",
-        nodeBinaryHint: "Node 24+ required (runs TypeScript natively). Leave blank to use the host daemon's Node binary.",
+        nodeBinaryHint:
+          "Node 24+ required (runs TypeScript natively). Leave blank to reuse a standalone daemon Node binary, or auto-detect a standalone Node 24+ binary on desktop Paseo.",
+        nodeBinaryMissingDefault:
+          "No standalone Node.js binary was auto-detected on this desktop host. Install Node 24+ or enter the path to your node executable here.",
         profileDirLabel: "AGY profile directory",
         profileDirPlaceholder: "~/.local/share/paseo/antigravity-acp/profile",
         profileDirHint: "Leave blank for Linux default profile dir, or AGY's default data dir on Windows.",
@@ -390,7 +393,10 @@ export const messages = defineTranslations({
         agyBinaryHint: "留空时自动使用当前宿主平台默认路径。",
         nodeBinaryLabel: "Node.js 可执行文件",
         nodeBinaryPlaceholder: "/usr/bin/node",
-        nodeBinaryHint: "需 Node 24+（原生运行 TypeScript）。留空时默认使用宿主机 Paseo 进程的 Node 路径。",
+        nodeBinaryHint:
+          "需 Node 24+（原生运行 TypeScript）。留空时非桌面版沿用 daemon 的 Node 路径，桌面版自动探测宿主机独立 Node 24+。",
+        nodeBinaryMissingDefault:
+          "当前桌面版宿主机未自动检测到独立 Node.js，请安装 Node 24+ 并在此填写 node 可执行文件路径。",
         profileDirLabel: "AGY profile 目录",
         profileDirPlaceholder: "~/.local/share/paseo/antigravity-acp/profile",
         profileDirHint: "留空时 Linux 使用默认 profile 目录，Windows 使用 AGY 默认数据目录。",

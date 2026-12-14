@@ -33,7 +33,7 @@ paseo plugin ls agy-magpie --json
 | `keyFile` | 网关密钥文件路径 | `~/.config/paseo/agy-magpie.key` |
 | `settingsFile` | 启动时读取的本地 Magpie 模型与档位配置 | `~/.gemini/antigravity-cli/magpie-settings.json` |
 | `agyBinary` | AGY 可执行文件 | 非 Windows：`~/.local/bin/agy`；Windows：`%LOCALAPPDATA%\agy\bin\agy.exe` |
-| `nodeBinary` | 执行适配器的 Node 24+ 可执行文件 | daemon 的 `process.execPath` |
+| `nodeBinary` | 执行适配器的 Node 24+ 可执行文件 | 非桌面版：daemon 的 `process.execPath`；桌面版 Electron 宿主：自动探测宿主机独立 `node`（不回退到 `Paseo.exe`，未检测到时需手动填写） |
 | `profileDir` | AGY profile 根目录 | 非 Windows：`~/.local/share/paseo/antigravity-acp/profile`；Windows：AGY 默认目录 |
 | `appDataDir` | profile 下的应用数据目录名，不能包含路径分隔符 | `antigravity-acp` |
 | `upstreamTimeoutSeconds` | 单次上游请求的总时限，单位秒 | `300` |

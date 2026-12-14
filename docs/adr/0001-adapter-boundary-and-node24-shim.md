@@ -37,7 +37,7 @@ With `paseo-model-sync` v0.5.0 (see `paseo-model-sync` ADR-0005), Paseo gained a
 
 5. **D4 · Pure Node 24 TypeScript Adapter Runtime**
    - The entire adapter (`config.ts`, `catalog.ts`, `gemini.ts`, `proxy.ts`, `acp.ts`, `launch.ts`, `search-policy.ts`) is implemented in erasable Node 24 TypeScript using only `node:*` built-in modules, removing the Python 3.10+ prerequisite.
-   - Settings schema migrates v1 → v2 automatically (`pythonBinary` → `nodeBinary`, defaulting to the daemon host's `process.execPath`, dropping `autoRefreshEnabled` and `refreshIntervalSeconds`).
+   - Settings schema migrates v1 → v2 automatically (`pythonBinary` → `nodeBinary`, reusing `process.execPath` on standalone Node daemons or probing for a standalone Node 24+ binary on Electron desktop hosts without falling back to `Paseo.exe`, and dropping `autoRefreshEnabled` and `refreshIntervalSeconds`).
 
 ## Consequences
 

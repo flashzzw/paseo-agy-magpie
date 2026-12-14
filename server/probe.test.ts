@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { settingsSchema } from "../shared/settings";
 import { resolveAdapterConfig } from "./config";
-import { checkAdapterFiles, createAdapterProbe } from "./probe";
+import { buildProbeEnv, checkAdapterFiles, createAdapterProbe } from "./probe";
 
 const probe = createAdapterProbe();
 let directory: string;
@@ -132,3 +132,63 @@ it("resolves file paths from the adapter config directory and bounds key reads a
   expect(() => checkAdapterFiles({ keyFile, settingsFile }, directory)).not.toThrow();
   expect(() => checkAdapterFiles({ keyFile: keyPath, settingsFile }, directory)).not.toThrow();
 });
+
+it("strips ELECTRON_RUN_AS_NODE case-insensitively from probe subprocess environments", async () => {
+  expect(
+    buildProbeEnv({
+      PATH: "/usr/bin",
+      ELECTRON_RUN_AS_NODE: "1",
+      electron_run_as_node: "1",
+      KEEP_ME: "yes",
+    }),
+  ).toEqual({
+    PATH: "/usr/bin",
+    KEEP_ME: "yes",
+  });
+
+  const previous = process.env.ELECTRON_RUN_AS_NODE;
+  process.env.ELECTRON_RUN_AS_NODE = "1";
+  try {
+    writeFileSync(
+      launcher,
+      [
+        'if ("ELECTRON_RUN_AS_NODE" in process.env) { console.error("leaked ELECTRON_RUN_AS_NODE"); process.exit(9); }',
+        "if (process.argv[4] === '--version') { console.log('agy 1.6.0'); process.exit(0); }",
+        `if (process.argv[4] === '--check-gateway') { process.stdout.write(${JSON.stringify(`${JSON.stringify(rawGatewayReport)}\n`)}); process.exit(0); }`,
+        "process.exit(2);",
+      ].join("\n"),
+    );
+    await expect(probe.checkVersion(config, launcher, configPath)).resolves.toBe("agy 1.6.0");
+    await expect(probe.checkGateway(config, launcher, configPath)).resolves.toMatchObject({ matchedModelCount: 2 });
+  } finally {
+    if (previous === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+    else process.env.ELECTRON_RUN_AS_NODE = previous;
+  }
+});
+
+it.skipIf(process.platform === "win32")(
+  "rejects non-Node executables (such as Electron binaries) and Node versions older than 24",
+  async () => {
+    const fakeElectron = join(directory, "Paseo");
+    writeFileSync(fakeElectron, "#!/bin/sh\necho 0.20.0\n");
+    chmodSync(fakeElectron, 0o755);
+
+    const electronConfig = resolveAdapterConfig(
+      settingsSchema.parse({ gatewayUrl: "https://gateway.test", nodeBinary: fakeElectron }),
+    );
+    await expect(probe.checkVersion(electronConfig, launcher, configPath)).rejects.toThrow(
+      "指定的 nodeBinary 不是独立的 Node.js 可执行文件（--version 输出：0.20.0）",
+    );
+
+    const oldNode = join(directory, "node20");
+    writeFileSync(oldNode, "#!/bin/sh\necho v20.18.0\n");
+    chmodSync(oldNode, 0o755);
+
+    const oldNodeConfig = resolveAdapterConfig(
+      settingsSchema.parse({ gatewayUrl: "https://gateway.test", nodeBinary: oldNode }),
+    );
+    await expect(probe.checkVersion(oldNodeConfig, launcher, configPath)).rejects.toThrow(
+      "检测到 Node.js v20.18.0，但适配器需要 Node.js 24 或更高版本",
+    );
+  },
+);

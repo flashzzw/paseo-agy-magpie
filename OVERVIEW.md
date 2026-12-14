@@ -19,7 +19,7 @@ Model browsing, file watching, and discovery refresh scheduling belong to Paseo 
 - A Magpie gateway, a local token file, and `magpie-settings.json` with `magpie/<model ID>` base entries and optional thinking aliases.
 - Optionally, `paseo-model-sync` v0.5.0+ for centralized model catalog management.
 
-Open **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl`, and check optional file paths, `nodeBinary`, profile settings, and timeouts. Empty `nodeBinary` uses the daemon's Node executable. **Test connection** checks configuration, local files, Node/AGY startup, and gateway authentication against a temporary configuration. Its model match counts are diagnostics and do not filter the startup catalog.
+Open **Settings → Plugins → Antigravity · Magpie**, enter `gatewayUrl`, and check optional file paths, `nodeBinary`, profile settings, and timeouts. Empty `nodeBinary` reuses the daemon's Node executable on standalone Node hosts, or probes for a standalone Node 24+ binary on Electron desktop Paseo hosts (never falling back to `Paseo.exe`). **Test connection** checks configuration, local files, Node 24+/AGY startup (with `ELECTRON_RUN_AS_NODE` stripped), and gateway authentication against a temporary configuration. Its model match counts are diagnostics and do not filter the startup catalog.
 
 Apply management when ready. The recovery controls restore the original command, restore the built-in default, or abandon management while keeping the current command. External command changes require an explicit choice before takeover. Command Center provides a shortcut to Settings.
 

@@ -1201,7 +1201,11 @@ function ReadySettingsView({
                 <SettingsInput
                   label={t("fields.nodeBinaryLabel")}
                   placeholder={t("fields.nodeBinaryPlaceholder")}
-                  hint={pathHint(t("fields.nodeBinaryHint"), defaultPaths?.nodeBinary)}
+                  hint={
+                    defaultPaths && !defaultPaths.nodeBinary
+                      ? `${t("fields.nodeBinaryHint")} ${t("fields.nodeBinaryMissingDefault")}`
+                      : pathHint(t("fields.nodeBinaryHint"), defaultPaths?.nodeBinary)
+                  }
                   initialValue={draft.nodeBinary}
                   onChangeText={(text: string) => updateField("nodeBinary", text)}
                   disabled={busy}

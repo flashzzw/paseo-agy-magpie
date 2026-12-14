@@ -4,7 +4,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { migrateSettings, settingsSchema } from "../shared/settings";
 import { validateAppDataDir, validateGatewayUrl } from "../shared/validation";
-import { describeDefaultPaths, describeResolvedPaths, resolveAdapterConfig, writeAdapterConfig } from "./config";
+import {
+  describeDefaultPaths,
+  describeResolvedPaths,
+  findStandaloneNode,
+  isElectronRuntime,
+  resolveAdapterConfig,
+  resolveDefaultNodeBinary,
+  writeAdapterConfig,
+} from "./config";
 import { sanitizeErrorMessage } from "./error-utils";
 
 let directory: string | undefined;
@@ -151,4 +159,102 @@ it("prefers the last stderr line and redacts bearer headers, secret fields and s
   expect(sanitizeErrorMessage(" Bearer a.bc-def\n")).toBe("Bearer [REDACTED]");
   expect(sanitizeErrorMessage({})).toBe("操作失败");
   expect(sanitizeErrorMessage("a".repeat(300))).toBe(`${"a".repeat(240)}…`);
+});
+
+describe("standalone nodeBinary discovery on Electron desktop hosts", () => {
+  it("distinguishes Electron host binaries from standalone Node executables", () => {
+    expect(isElectronRuntime("/usr/bin/node", { node: "24.13.0" })).toBe(false);
+    expect(isElectronRuntime("C:\\nvm4w\\nodejs\\node.exe", { node: "24.13.0" })).toBe(false);
+    expect(isElectronRuntime("/usr/bin/nodejs", { node: "24.13.0" })).toBe(false);
+    expect(isElectronRuntime("/usr/bin/node24", { node: "24.13.0" })).toBe(false);
+    expect(isElectronRuntime("/usr/bin/node", { node: "24.13.0", electron: "35.0.0" })).toBe(true);
+    expect(isElectronRuntime("C:\\Program Files\\Paseo\\Paseo.exe", { node: "24.13.0" })).toBe(true);
+    expect(isElectronRuntime("/Applications/Paseo.app/Contents/MacOS/Paseo", { node: "24.13.0" })).toBe(true);
+  });
+
+  it("finds standalone node.exe on Windows Electron hosts via Path, NVM_SYMLINK, and NVM_HOME", () => {
+    const winExecPath = "C:\\Program Files\\Paseo\\Paseo.exe";
+    const electronVersions = { node: "24.0.0", electron: "35.0.0" };
+
+    // 1. Prefers quoted Path entry (case-insensitive env key on Windows)
+    const fromPath = resolveDefaultNodeBinary({
+      platform: "win32",
+      execPath: winExecPath,
+      versions: electronVersions,
+      home: "C:\\Users\\admin",
+      env: { Path: '"C:\\nvm4w\\nodejs";C:\\Windows\\System32' },
+      isExecutableFile: (p) => p === "C:\\nvm4w\\nodejs\\node.exe",
+    });
+    expect(fromPath).toBe("C:\\nvm4w\\nodejs\\node.exe");
+
+    // 2. Falls back to NVM_SYMLINK / ProgramFiles when PATH is empty
+    const fromSymlink = findStandaloneNode({
+      platform: "win32",
+      execPath: winExecPath,
+      versions: electronVersions,
+      home: "C:\\Users\\admin",
+      env: { PATH: "", NVM_SYMLINK: "C:\\nvm4w\\nodejs" },
+      isExecutableFile: (p) => p === "C:\\nvm4w\\nodejs\\node.exe",
+    });
+    expect(fromSymlink).toBe("C:\\nvm4w\\nodejs\\node.exe");
+
+    // 3. Falls back to highest semver directory in NVM_HOME
+    const fromNvmHome = findStandaloneNode({
+      platform: "win32",
+      execPath: winExecPath,
+      versions: electronVersions,
+      home: "C:\\Users\\admin",
+      env: { PATH: "", NVM_HOME: "C:\\nvm4w" },
+      listDirNames: (dir) => (dir === "C:\\nvm4w" ? ["v20.18.0", "v24.13.0", "v22.12.0", "misc"] : []),
+      isExecutableFile: (p) => p === "C:\\nvm4w\\v24.13.0\\node.exe" || p === "C:\\nvm4w\\v20.18.0\\node.exe",
+    });
+    expect(fromNvmHome).toBe("C:\\nvm4w\\v24.13.0\\node.exe");
+  });
+
+  it("finds standalone node on macOS Electron hosts via Homebrew or ~/.nvm", () => {
+    const macExecPath = "/Applications/Paseo.app/Contents/MacOS/Paseo";
+    const electronVersions = { node: "24.0.0", electron: "35.0.0" };
+
+    expect(
+      resolveDefaultNodeBinary({
+        platform: "darwin",
+        execPath: macExecPath,
+        versions: electronVersions,
+        home: "/Users/dev",
+        env: { PATH: "/usr/bin:/bin" },
+        isExecutableFile: (p) => p === "/opt/homebrew/bin/node",
+      }),
+    ).toBe("/opt/homebrew/bin/node");
+
+    expect(
+      resolveDefaultNodeBinary({
+        platform: "darwin",
+        execPath: macExecPath,
+        versions: electronVersions,
+        home: "/Users/dev",
+        env: { PATH: "" },
+        listDirNames: (dir) => (dir === "/Users/dev/.nvm/versions/node" ? ["v20.18.0", "v24.2.0"] : []),
+        isExecutableFile: (p) => p === "/Users/dev/.nvm/versions/node/v24.2.0/bin/node",
+      }),
+    ).toBe("/Users/dev/.nvm/versions/node/v24.2.0/bin/node");
+  });
+
+  it("never falls back to Paseo.exe when no standalone Node is found and fails fast in resolveAdapterConfig", () => {
+    const context = {
+      platform: "win32" as const,
+      execPath: "C:\\Program Files\\Paseo\\Paseo.exe",
+      versions: { node: "24.0.0", electron: "35.0.0" },
+      home: "C:\\Users\\admin",
+      env: { PATH: "C:\\Program Files\\Paseo" },
+      isExecutableFile: () => false,
+      listDirNames: () => [],
+    };
+
+    const defaults = describeDefaultPaths(context);
+    expect(defaults.nodeBinary).toBe("");
+    expect(() => resolveAdapterConfig(validSettings, context)).toThrow("未在宿主机检测到独立的 Node.js 24+ 可执行文件");
+
+    const explicit = resolveAdapterConfig({ ...validSettings, nodeBinary: "C:\\nvm4w\\nodejs\\node.exe" }, context);
+    expect(explicit.nodeBinary).toBe("C:\\nvm4w\\nodejs\\node.exe");
+  });
 });

@@ -19,7 +19,7 @@ ACP 启动从本地 `magpie-settings.json` 读取模型列表与思考档位，�
 - Magpie 网关、本地 token 文件，以及包含 `magpie/<模型 ID>` 基础条目和可选思考档位别名的 `magpie-settings.json`。
 - 可选搭配 `paseo-model-sync` v0.5.0+，统一管理模型目录。
 
-进入 **Settings → Plugins → Antigravity · Magpie**，填写 `gatewayUrl`，检查文件路径、`nodeBinary`、profile 与超时。`nodeBinary` 留空使用 daemon 的 Node 可执行文件。点击 **测试连接**，使用临时配置检查配置格式、本地文件、Node/AGY 启动与网关鉴权。模型匹配数量用于诊断，不会过滤启动目录。
+进入 **Settings → Plugins → Antigravity · Magpie**，填写 `gatewayUrl`，检查文件路径、`nodeBinary`、profile 与超时。`nodeBinary` 留空时，非桌面版复用 daemon 的 Node 可执行文件；桌面版（Electron 宿主）自动探测宿主机独立 Node 24+，不会回退到 `Paseo.exe`（未检测到时需手动填写）。点击 **测试连接**，使用临时配置检查配置格式、本地文件、Node 24+/AGY 启动（剥离 `ELECTRON_RUN_AS_NODE`）与网关鉴权。模型匹配数量用于诊断，不会过滤启动目录。
 
 确认后应用托管。恢复区支持还原原始命令、恢复内置默认命令，或放弃托管并保留当前命令。遇到外部 command 修改时，需明确选择后才能重新接管。Command Center 提供打开设置的快捷入口。
 

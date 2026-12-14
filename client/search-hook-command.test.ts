@@ -26,3 +26,33 @@ it("generates a PowerShell command for Windows paths with spaces and apostrophes
     searchPolicyPath: "C:\\plugin data\\search-policy.ts",
   })).toBe("& 'C:\\Program Files\\nodejs\\node.exe' 'C:\\plugin data\\search-policy.ts' '--install' 'C:\\AGY user''s profile\\config\\hooks.json'");
 });
+
+it("falls back to a placeholder node command when desktop host could not auto-detect standalone Node", () => {
+  const resolvedPaths = describeResolvedPaths(settingsSchema.parse({}));
+  expect(
+    buildSearchHookInstallCommand({
+      resolvedPaths: {
+        ...resolvedPaths,
+        platform: "win32",
+        nodeBinary: "",
+        hooksFile: "C:\\Users\\admin\\.gemini\\antigravity-cli\\config\\hooks.json",
+      },
+      searchPolicyPath: "C:\\Users\\admin\\.paseo\\plugin-data\\agy-magpie\\search-policy.ts",
+    }),
+  ).toBe(
+    "& 'node.exe' 'C:\\Users\\admin\\.paseo\\plugin-data\\agy-magpie\\search-policy.ts' '--install' 'C:\\Users\\admin\\.gemini\\antigravity-cli\\config\\hooks.json'",
+  );
+  expect(
+    buildSearchHookInstallCommand({
+      resolvedPaths: {
+        ...resolvedPaths,
+        platform: "darwin",
+        nodeBinary: "",
+        hooksFile: "/Users/dev/.gemini/antigravity-cli/config/hooks.json",
+      },
+      searchPolicyPath: "/Users/dev/.paseo/plugin-data/agy-magpie/search-policy.ts",
+    }),
+  ).toBe(
+    "node /Users/dev/.paseo/plugin-data/agy-magpie/search-policy.ts --install /Users/dev/.gemini/antigravity-cli/config/hooks.json",
+  );
+});
