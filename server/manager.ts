@@ -203,7 +203,7 @@ export class AntigravityManager {
           throw error;
         }
       }
-      writeAdapterConfig(paths.adapterConfigPath, config);
+      writeAdapterConfig(paths.adapterConfigPath, config, { labelsCacheFile: paths.modelLabelsCachePath });
 
       let { backup } = state;
       if (stateRead.status !== "corrupt" && backup === null && !isOwnManagedCommand(current.command, paths)) {
@@ -293,7 +293,9 @@ export class AntigravityManager {
 
       const settings = await this.readSettings();
       if (!settings.config || settings.revision === this.rejectedRevision) return false;
-      return writeAdapterConfig(paths.adapterConfigPath, settings.config);
+      return writeAdapterConfig(paths.adapterConfigPath, settings.config, {
+        labelsCacheFile: paths.modelLabelsCachePath,
+      });
     });
   }
 
@@ -333,10 +335,12 @@ export class AntigravityManager {
     if (!(await runStep("files", "密钥和设置文件检查", () => checkFiles(checkedConfig, paths.root)))) return result;
 
     const temporary = paths.preflightConfigPath(randomUUID());
+    const preflightWriteOptions =
+      input.settings === undefined ? { labelsCacheFile: paths.modelLabelsCachePath } : undefined;
     try {
       if (
         !(await runStep("runtime", "Node 与 AGY 启动检查", async () => {
-          writeAdapterConfig(temporary, checkedConfig);
+          writeAdapterConfig(temporary, checkedConfig, preflightWriteOptions);
           result.agyVersion = await probe.checkVersion(checkedConfig, launcher, temporary, this.lifetime.signal);
           return result.agyVersion;
         }))

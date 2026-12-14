@@ -68,11 +68,19 @@ export function resolveAdapterConfig(values: AgyMagpieSettings): AdapterConfig {
   };
 }
 
+export interface WriteAdapterConfigOptions {
+  labelsCacheFile?: string;
+}
+
 /**
  * Atomically writes the Node 24 adapter configuration with owner-only permissions
  * when its content differs from disk. Returns `true` when written.
  */
-export function writeAdapterConfig(target: string, config: AdapterConfig): boolean {
+export function writeAdapterConfig(
+  target: string,
+  config: AdapterConfig,
+  options: WriteAdapterConfigOptions = {},
+): boolean {
   const payload = {
     gatewayUrl: config.gatewayUrl,
     keyFile: config.keyFile,
@@ -82,6 +90,7 @@ export function writeAdapterConfig(target: string, config: AdapterConfig): boole
     upstreamTimeoutSeconds: config.upstreamTimeoutSeconds,
     heartbeatSeconds: config.heartbeatSeconds,
     ...(config.profileDir ? { profileDir: config.profileDir } : {}),
+    ...(options.labelsCacheFile ? { labelsCacheFile: options.labelsCacheFile } : {}),
   };
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 

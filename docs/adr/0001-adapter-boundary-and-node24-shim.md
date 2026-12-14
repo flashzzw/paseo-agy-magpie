@@ -19,10 +19,11 @@ With `paseo-model-sync` v0.5.0 (see `paseo-model-sync` ADR-0005), Paseo gained a
    - `paseo-agy-magpie` **never** writes `providers.antigravity.models` and does not schedule periodic model catalog refreshes. Model browsing, watch triggers, static override cleanup, and discovery refresh scheduling belong to `paseo-model-sync` v0.5.0+.
    - When `providers.antigravity.models` has a non-empty static override, `paseo-agy-magpie` reports it read-only (`staticModelsOverride: true`) and directs the user to clear it in Model Sync.
 
-2. **D1 · Local-Only Model Loading on `agy acp` Startup**
+2. **D1 · Local-First Model Loading & Bounded Gateway Label Cache on `agy acp` Startup**
    - `agy acp` in local gateway mode requires `AGY_LLM_GATEWAY_MODELS` at spawn time and per-model thinking `levels` for ACP `magpie_thinking_level` injection.
-   - `adapter/catalog.ts` (`loadLocalCatalog`) reads only local `magpie-settings.json` at launch with **zero blocking network calls**, so transient Magpie Gateway outages never prevent `agy acp` from starting.
-   - Live `GET <gatewayUrl>/v1/models` reachability and auth checks remain available on demand via `--check-gateway` during Settings **Preflight** diagnostics.
+   - `adapter/catalog.ts` (`loadLocalCatalog` / `loadCatalogWithLabelCache`) reads the model list and thinking presets exclusively from local `magpie-settings.json`. Display names prefer explicit local `label` entries, then fall back to a gateway-scoped local cache (`<paseoHome>/plugin-data/agy-magpie/model-labels.json`, `0600` atomic write, preferring `magpie_label` > `display_name` > `name`), and finally to the raw `modelId`.
+   - When all models have explicit local labels or hit `model-labels.json`, startup makes zero blocking network requests (stale caches past TTL trigger an abortable, socket-unref'd background refresh). Only a cache miss triggers a bounded 800 ms `GET <gatewayUrl>/v1/models` backfill that persists on success and falls back silently on timeout or outage, so transient gateway outages never prevent `agy acp` from starting.
+   - Live `GET <gatewayUrl>/v1/models` reachability and auth checks remain available on demand via `--check-gateway` during Settings **Preflight** diagnostics (updating `model-labels.json` only when checking saved settings, never when checking unsaved drafts).
 
 3. **D2 · Stable Entrypoint Shims and Zero Production Dependencies**
    - `materializeAdapter` writes versioned files into `<paseoHome>/plugin-data/agy-magpie/runtime/<digest>/` (retaining one historical digest for running sessions), writes `<paseoHome>/plugin-data/agy-magpie/package.json` (`{"type":"module"}`), and atomically updates stable shims `<paseoHome>/plugin-data/agy-magpie/launch.ts` and `search-policy.ts`.

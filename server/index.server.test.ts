@@ -175,3 +175,12 @@ it("does not sync a revision rejected by apply, and syncs a subsequent saved rev
   await vi.advanceTimersByTimeAsync(500);
   expect(readFileSync(paths.adapterConfigPath, "utf8")).toContain("https://fixed.test");
 });
+
+it("backfills labelsCacheFile into an existing managed adapter.json on plugin boot", async () => {
+  const { paths } = setup({ managed: true });
+  await vi.advanceTimersByTimeAsync(500);
+  expect(JSON.parse(readFileSync(paths.adapterConfigPath, "utf8"))).toMatchObject({
+    gatewayUrl: "https://gateway.test",
+    labelsCacheFile: paths.modelLabelsCachePath,
+  });
+});

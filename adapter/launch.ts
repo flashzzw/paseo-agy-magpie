@@ -7,7 +7,12 @@ import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadSearchMcp, Relay, SessionOptions, stopChild, waitChildExit } from "./acp.ts";
-import { checkGatewayHealth, loadLocalCatalog, type Catalog } from "./catalog.ts";
+import {
+  checkGatewayHealth,
+  loadCatalogWithLabelCache,
+  probeGateway,
+  type Catalog,
+} from "./catalog.ts";
 import { defaultMcpRoot, loadAdapterConfig, readGatewayToken, type AdapterRuntimeConfig } from "./config.ts";
 import { LocalGateway } from "./proxy.ts";
 
@@ -178,6 +183,7 @@ export async function serve(
 export interface MainDeps {
   runVersion?: (agyBinary: string) => number;
   checkGateway?: typeof checkGatewayHealth;
+  probeGateway?: typeof probeGateway;
   runServe?: typeof serve;
   stdout?: { write(chunk: string): unknown };
   stderr?: { write(chunk: string): unknown };
@@ -218,14 +224,26 @@ export async function main(argv: readonly string[] = process.argv.slice(2), deps
         config.gatewayUrl,
         token,
         config.settingsFile,
+        undefined,
+        config.labelsCacheFile,
       );
       stdout.write(`${JSON.stringify(report)}\n`);
       return 0;
     }
 
-    // D1: Local-only model catalog load on `agy acp` startup (zero network dependency).
-    const catalog = loadLocalCatalog(config.settingsFile);
-    return await (deps.runServe ?? serve)(config, token, catalog, args.agyArgs);
+    // Local-first catalog load with bounded (800ms) gateway label cache backfill on miss.
+    const loaded = await loadCatalogWithLabelCache({
+      settingsFile: config.settingsFile,
+      gatewayUrl: config.gatewayUrl,
+      token,
+      labelsCacheFile: config.labelsCacheFile,
+      probe: deps.probeGateway,
+    });
+    try {
+      return await (deps.runServe ?? serve)(config, token, loaded.catalog, args.agyArgs);
+    } finally {
+      loaded.cancelBackgroundRefresh();
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === "EPIPE") {
       return 0;

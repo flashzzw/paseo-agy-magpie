@@ -379,7 +379,9 @@ it("preflights draft settings in an isolated 0600 file and returns gateway healt
   const draft = settingsSchema.parse({ gatewayUrl: "https://draft-gateway.test/api", keyFile: "/fake/key" });
   probe.checkVersion.mockImplementationOnce(async (_config, _launcher, path) => {
     expect(path).not.toBe(paths.adapterConfigPath);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ gatewayUrl: draft.gatewayUrl });
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    expect(parsed).toMatchObject({ gatewayUrl: draft.gatewayUrl });
+    expect(parsed).not.toHaveProperty("labelsCacheFile");
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
     return "draft version";
   });
@@ -419,4 +421,21 @@ it("skips dependent preflight steps and removes the temporary file on runtime an
   probe.checkGateway.mockRejectedValueOnce(new Error("gateway offline"));
   expect((await manager.preflight()).steps.map(({ status }) => status)).toEqual(["pass", "pass", "pass", "fail"]);
   expect(readdirSync(paths.root)).toEqual([]);
+});
+
+it("wires labelsCacheFile into managed adapter.json and saved-settings preflight without polluting drafts", async () => {
+  const { manager, paseo, paths, probe } = fixture();
+  await manager.apply(paseo);
+  expect(JSON.parse(readFileSync(paths.adapterConfigPath, "utf8"))).toMatchObject({
+    labelsCacheFile: paths.modelLabelsCachePath,
+  });
+
+  probe.checkGateway.mockImplementationOnce(async (_config, _launcher, path) => {
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+      labelsCacheFile: paths.modelLabelsCachePath,
+    });
+    return gatewayReport;
+  });
+  const savedCheck = await manager.preflight();
+  expect(savedCheck.ok).toBe(true);
 });

@@ -1,16 +1,24 @@
 /**
- * Local-only Magpie model catalog reader for `agy acp` startup (D1),
- * plus an on-demand `/v1/models` gateway health probe for Settings Preflight.
+ * Local-first Magpie model catalog reader for `agy acp` startup, with a bounded
+ * gateway label cache (`magpie_label` > `display_name` > `name`) and an on-demand
+ * `/v1/models` gateway health probe for Settings Preflight.
  */
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { dirname } from "node:path";
 import { normalizeGatewayUrl, stripBom } from "./config.ts";
 
 const SETTINGS_PAYLOAD = "settings_invalid_payload";
 const GATEWAY_PAYLOAD = "gateway_invalid_payload";
 const MAX_GATEWAY_BYTES = 4 * 1024 * 1024;
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export const LABEL_CACHE_VERSION = 1;
+export const DEFAULT_LABEL_MISS_TIMEOUT_MS = 800;
+export const DEFAULT_LABEL_STALE_TTL_MS = 10 * 60 * 1000;
+const BACKGROUND_REFRESH_TIMEOUT_MS = 3_000;
 
 export interface CatalogErrorOptions {
   statusCode?: number;
@@ -50,9 +58,28 @@ export interface Catalog {
   readonly defaultLevel: string;
 }
 
+export interface RemoteModelLabel {
+  readonly magpieLabel: string | null;
+  readonly displayName: string | null;
+  readonly name: string | null;
+}
+
+export interface LabelCache {
+  readonly version: 1;
+  readonly gatewayUrl: string;
+  readonly updatedAt: string;
+  readonly models: Readonly<Record<string, RemoteModelLabel>>;
+}
+
 export interface GatewayProbeResult {
   readonly remoteModelCount: number;
   readonly remoteModelIds: readonly string[];
+  readonly remoteLabels: Readonly<Record<string, RemoteModelLabel>>;
+}
+
+export interface ProbeGatewayOptions {
+  readonly signal?: AbortSignal;
+  readonly unrefSocket?: boolean;
 }
 
 export interface GatewayCheckReport {
@@ -63,10 +90,35 @@ export interface GatewayCheckReport {
   readonly defaultLevel: string;
 }
 
+export interface LoadCatalogWithLabelsOptions {
+  readonly settingsFile: string;
+  readonly gatewayUrl: string;
+  readonly token: string;
+  readonly labelsCacheFile: string | null;
+  readonly missTimeoutMs?: number;
+  readonly staleTtlMs?: number;
+  readonly probe?: typeof probeGateway;
+  readonly now?: () => number;
+}
+
+export interface LoadedCatalogResult {
+  readonly catalog: Catalog;
+  readonly backgroundRefresh: Promise<void> | null;
+  readonly cancelBackgroundRefresh: () => void;
+}
+
 interface MagpieEntry {
   readonly modelId: string;
   readonly thinkingLevel: string | null;
   readonly label: string | null;
+}
+
+interface ParsedLocalSettings {
+  readonly sortedIds: readonly string[];
+  readonly explicitLabels: ReadonlyMap<string, string>;
+  readonly levelsByModel: ReadonlyMap<string, readonly string[]>;
+  readonly defaultModel: string;
+  readonly defaultLevel: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -100,6 +152,12 @@ function optionalString(value: unknown, field: string, code: string): string | n
   return value;
 }
 
+function optionalTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function orderLevels(levels: readonly string[]): readonly string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -114,6 +172,15 @@ function orderLevels(levels: readonly string[]): readonly string[] {
     ...unique.filter((level) => !(EFFORT_ORDER as readonly string[]).includes(level)),
   ];
   return Object.freeze(ordered);
+}
+
+/**
+ * Selects the best display name from a cached remote gateway model entry.
+ * Priority: `magpie_label` > `display_name` > `name`.
+ */
+export function preferredCachedLabel(entry: RemoteModelLabel | undefined): string | null {
+  if (!entry) return null;
+  return entry.magpieLabel ?? entry.displayName ?? entry.name ?? null;
 }
 
 export function createCatalog(models: readonly CatalogModel[], defaultModel: string, defaultLevel: string): Catalog {
@@ -136,11 +203,7 @@ export function createCatalog(models: readonly CatalogModel[], defaultModel: str
   });
 }
 
-/**
- * Loads the model list and reasoning presets exclusively from local `magpie-settings.json`.
- * Makes zero network requests so transient gateway outages never block `agy acp` startup.
- */
-export function loadLocalCatalog(settingsFile: string): Catalog {
+function parseLocalSettings(settingsFile: string): ParsedLocalSettings {
   let rawBytes: Buffer;
   try {
     rawBytes = readFileSync(settingsFile);
@@ -216,50 +279,201 @@ export function loadLocalCatalog(settingsFile: string): Catalog {
     throw new CatalogError("settings_no_models");
   }
 
-  const models: CatalogModel[] = [...baseModelIds]
-    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-    .map((modelId) =>
-      Object.freeze({
-        id: modelId,
-        name: baseLabels.get(modelId) ?? anyLabels.get(modelId) ?? modelId,
-        levels: orderLevels(levelsByModel.get(modelId) ?? []),
-      }),
-    );
+  const sortedIds = [...baseModelIds].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const explicitLabels = new Map<string, string>();
+  const orderedLevels = new Map<string, readonly string[]>();
+  for (const modelId of sortedIds) {
+    const label = baseLabels.get(modelId) ?? anyLabels.get(modelId);
+    if (label !== undefined) {
+      explicitLabels.set(modelId, label);
+    }
+    orderedLevels.set(modelId, orderLevels(levelsByModel.get(modelId) ?? []));
+  }
 
-  const byId = new Map(models.map((model) => [model.id, model]));
   const selectedEntry = selectedAlias ? entries.get(selectedAlias) : undefined;
   let defaultModel: string;
   let defaultLevel: string;
-  if (selectedEntry && byId.has(selectedEntry.modelId)) {
+  if (selectedEntry && baseModelIds.has(selectedEntry.modelId)) {
     defaultModel = selectedEntry.modelId;
     defaultLevel = selectedEntry.thinkingLevel ?? "auto";
   } else {
-    defaultModel = models[0]!.id;
+    defaultModel = sortedIds[0]!;
     defaultLevel = "auto";
   }
 
-  const selectedModel = byId.get(defaultModel)!;
-  if (defaultLevel !== "auto" && !selectedModel.levels.includes(defaultLevel)) {
+  const selectedLevels = orderedLevels.get(defaultModel) ?? [];
+  if (defaultLevel !== "auto" && !selectedLevels.includes(defaultLevel)) {
     defaultLevel = "auto";
   }
 
-  return createCatalog(models, defaultModel, defaultLevel);
+  return {
+    sortedIds,
+    explicitLabels,
+    levelsByModel: orderedLevels,
+    defaultModel,
+    defaultLevel,
+  };
+}
+
+function buildCatalogFromParsed(
+  parsed: ParsedLocalSettings,
+  cachedLabels?: Readonly<Record<string, RemoteModelLabel>> | null,
+): Catalog {
+  const models: CatalogModel[] = parsed.sortedIds.map((modelId) => {
+    const explicit = parsed.explicitLabels.get(modelId);
+    const cached = cachedLabels ? preferredCachedLabel(cachedLabels[modelId]) : null;
+    return Object.freeze({
+      id: modelId,
+      name: explicit ?? cached ?? modelId,
+      levels: parsed.levelsByModel.get(modelId) ?? Object.freeze([]),
+    });
+  });
+  return createCatalog(models, parsed.defaultModel, parsed.defaultLevel);
 }
 
 /**
- * On-demand health and authentication probe against `<gatewayUrl>/v1/models`.
+ * Loads the model list and reasoning presets from local `magpie-settings.json`,
+ * optionally filling missing display names from a cached gateway label map.
+ * Priority per model: explicit `magpie-settings.json` label > cached gateway label > modelId.
+ */
+export function loadLocalCatalog(
+  settingsFile: string,
+  cachedLabels?: Readonly<Record<string, RemoteModelLabel>> | null,
+): Catalog {
+  return buildCatalogFromParsed(parseLocalSettings(settingsFile), cachedLabels);
+}
+
+/**
+ * Reads a gateway-scoped model label cache file.
+ * Returns `null` silently on missing, unreadable, corrupt, outdated, or mismatched-gateway files.
+ */
+export function readLabelCache(cacheFile: string | null, expectedGatewayUrl: string): LabelCache | null {
+  if (!cacheFile) return null;
+  let normalizedExpected: string;
+  try {
+    normalizedExpected = normalizeGatewayUrl(expectedGatewayUrl);
+  } catch {
+    return null;
+  }
+
+  let decoded: unknown;
+  try {
+    const rawBytes = readFileSync(cacheFile);
+    const rawText = stripBom(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));
+    decoded = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+
+  if (!isPlainObject(decoded) || decoded.version !== LABEL_CACHE_VERSION) {
+    return null;
+  }
+  if (typeof decoded.gatewayUrl !== "string") {
+    return null;
+  }
+  let cachedGatewayUrl: string;
+  try {
+    cachedGatewayUrl = normalizeGatewayUrl(decoded.gatewayUrl);
+  } catch {
+    return null;
+  }
+  if (cachedGatewayUrl !== normalizedExpected) {
+    return null;
+  }
+  if (!isPlainObject(decoded.models)) {
+    return null;
+  }
+
+  const models: Record<string, RemoteModelLabel> = Object.create(null) as Record<string, RemoteModelLabel>;
+  for (const [modelId, rawEntry] of Object.entries(decoded.models)) {
+    if (!modelId || !isPlainObject(rawEntry)) continue;
+    models[modelId] = Object.freeze({
+      magpieLabel: optionalTrimmedString(rawEntry.magpieLabel),
+      displayName: optionalTrimmedString(rawEntry.displayName),
+      name: optionalTrimmedString(rawEntry.name),
+    });
+  }
+
+  const updatedAt = typeof decoded.updatedAt === "string" ? decoded.updatedAt : "";
+  return Object.freeze({
+    version: LABEL_CACHE_VERSION,
+    gatewayUrl: cachedGatewayUrl,
+    updatedAt,
+    models: Object.freeze(models),
+  });
+}
+
+/**
+ * Atomically writes the gateway-scoped model label cache with owner-only permissions.
+ * Best-effort: swallows I/O errors and returns `false` rather than disrupting adapter execution.
+ */
+export function writeLabelCache(
+  cacheFile: string,
+  gatewayUrl: string,
+  remoteLabels: Readonly<Record<string, RemoteModelLabel>>,
+  now: () => string = () => new Date().toISOString(),
+): boolean {
+  let normalizedGateway: string;
+  try {
+    normalizedGateway = normalizeGatewayUrl(gatewayUrl);
+  } catch {
+    return false;
+  }
+
+  const sortedModels: Record<string, RemoteModelLabel> = {};
+  for (const modelId of Object.keys(remoteLabels).sort()) {
+    const entry = remoteLabels[modelId];
+    if (!entry) continue;
+    sortedModels[modelId] = {
+      magpieLabel: optionalTrimmedString(entry.magpieLabel),
+      displayName: optionalTrimmedString(entry.displayName),
+      name: optionalTrimmedString(entry.name),
+    };
+  }
+
+  const payload = {
+    version: LABEL_CACHE_VERSION,
+    gatewayUrl: normalizedGateway,
+    updatedAt: now(),
+    models: sortedModels,
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  const temporary = `${cacheFile}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dirname(cacheFile), { recursive: true, mode: 0o700 });
+    writeFileSync(temporary, serialized, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, cacheFile);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  }
+}
+
+/**
+ * On-demand health, authentication, and label metadata probe against `<gatewayUrl>/v1/models`.
  * Never follows redirects (preventing credential leaks) and never uses system proxies.
  */
 export async function probeGateway(
   gatewayUrl: string,
   token: string,
   timeoutMs: number = 5_000,
+  options: ProbeGatewayOptions = {},
 ): Promise<GatewayProbeResult> {
   let endpoint: URL;
   try {
     endpoint = new URL(`${normalizeGatewayUrl(gatewayUrl)}/v1/models`);
   } catch {
     throw new CatalogError("gateway_invalid_url");
+  }
+
+  if (options.signal?.aborted) {
+    throw new CatalogError("gateway_unreachable");
   }
 
   const client = endpoint.protocol === "https:" ? https : http;
@@ -269,6 +483,7 @@ export async function probeGateway(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
       fn();
     };
 
@@ -313,6 +528,18 @@ export async function probeGateway(
       },
     );
 
+    const onAbort = () => {
+      req.destroy();
+      finish(() => rejectPromise(new CatalogError("gateway_unreachable")));
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (options.unrefSocket) {
+      req.on("socket", (socket) => {
+        socket.unref();
+      });
+    }
+
     const timer = setTimeout(() => {
       req.destroy();
       finish(() => rejectPromise(new CatalogError("gateway_unreachable")));
@@ -338,6 +565,7 @@ export async function probeGateway(
 
   const seen = new Set<string>();
   const remoteModelIds: string[] = [];
+  const remoteLabels: Record<string, RemoteModelLabel> = Object.create(null) as Record<string, RemoteModelLabel>;
   for (let index = 0; index < decoded.data.length; index += 1) {
     const item = decoded.data[index];
     if (!isPlainObject(item)) {
@@ -349,12 +577,112 @@ export async function probeGateway(
     }
     seen.add(modelId);
     remoteModelIds.push(modelId);
+    remoteLabels[modelId] = Object.freeze({
+      magpieLabel: optionalTrimmedString(item.magpie_label),
+      displayName: optionalTrimmedString(item.display_name),
+      name: optionalTrimmedString(item.name),
+    });
   }
 
   return Object.freeze({
     remoteModelCount: remoteModelIds.length,
     remoteModelIds: Object.freeze(remoteModelIds.sort()),
+    remoteLabels: Object.freeze(remoteLabels),
   });
+}
+
+function isCacheStale(cache: LabelCache, nowMs: number, staleTtlMs: number): boolean {
+  if (staleTtlMs <= 0) return true;
+  const parsedMs = Date.parse(cache.updatedAt);
+  if (!Number.isFinite(parsedMs)) return true;
+  return nowMs - parsedMs >= staleTtlMs;
+}
+
+/**
+ * Loads the startup catalog from local `magpie-settings.json` and resolves missing display names
+ * through the local gateway label cache:
+ * - If every model already has an explicit `label` in `magpie-settings.json`: zero cache/network I/O.
+ * - If every unlabeled model hits `labelsCacheFile`: zero blocking network I/O (with optional
+ *   non-blocking, abortable background refresh when the cache exceeds `staleTtlMs`).
+ * - If the cache is missing or lacks any unlabeled model: performs a bounded `missTimeoutMs`
+ *   (default 800ms) `/v1/models` fetch, persists the cache on success, and falls back silently on failure.
+ */
+export async function loadCatalogWithLabelCache(
+  options: LoadCatalogWithLabelsOptions,
+): Promise<LoadedCatalogResult> {
+  const parsed = parseLocalSettings(options.settingsFile);
+  const unlabeledIds = parsed.sortedIds.filter((modelId) => !parsed.explicitLabels.has(modelId));
+  const noop = () => {};
+
+  if (unlabeledIds.length === 0) {
+    return {
+      catalog: buildCatalogFromParsed(parsed, null),
+      backgroundRefresh: null,
+      cancelBackgroundRefresh: noop,
+    };
+  }
+
+  const probe = options.probe ?? probeGateway;
+  const now = options.now ?? (() => Date.now());
+  const missTimeoutMs = options.missTimeoutMs ?? DEFAULT_LABEL_MISS_TIMEOUT_MS;
+  const staleTtlMs = options.staleTtlMs ?? DEFAULT_LABEL_STALE_TTL_MS;
+
+  const cached = readLabelCache(options.labelsCacheFile, options.gatewayUrl);
+  const hasMiss =
+    !cached || unlabeledIds.some((modelId) => !Object.prototype.hasOwnProperty.call(cached.models, modelId));
+
+  if (hasMiss) {
+    try {
+      const remote = await probe(options.gatewayUrl, options.token, missTimeoutMs);
+      if (options.labelsCacheFile) {
+        writeLabelCache(options.labelsCacheFile, options.gatewayUrl, remote.remoteLabels, () =>
+          new Date(now()).toISOString(),
+        );
+      }
+      return {
+        catalog: buildCatalogFromParsed(parsed, remote.remoteLabels),
+        backgroundRefresh: null,
+        cancelBackgroundRefresh: noop,
+      };
+    } catch {
+      return {
+        catalog: buildCatalogFromParsed(parsed, cached?.models ?? null),
+        backgroundRefresh: null,
+        cancelBackgroundRefresh: noop,
+      };
+    }
+  }
+
+  const catalog = buildCatalogFromParsed(parsed, cached.models);
+  if (options.labelsCacheFile && isCacheStale(cached, now(), staleTtlMs)) {
+    const controller = new AbortController();
+    const cacheFile = options.labelsCacheFile;
+    const backgroundRefresh = probe(options.gatewayUrl, options.token, BACKGROUND_REFRESH_TIMEOUT_MS, {
+      signal: controller.signal,
+      unrefSocket: true,
+    })
+      .then((remote) => {
+        if (!controller.signal.aborted) {
+          writeLabelCache(cacheFile, options.gatewayUrl, remote.remoteLabels, () =>
+            new Date(now()).toISOString(),
+          );
+        }
+      })
+      .catch(() => {
+        // Best-effort background refresh; never surface errors to ACP runtime.
+      });
+    return {
+      catalog,
+      backgroundRefresh,
+      cancelBackgroundRefresh: () => controller.abort(),
+    };
+  }
+
+  return {
+    catalog,
+    backgroundRefresh: null,
+    cancelBackgroundRefresh: noop,
+  };
 }
 
 export async function checkGatewayHealth(
@@ -362,9 +690,13 @@ export async function checkGatewayHealth(
   token: string,
   settingsFile: string,
   timeoutMs: number = 5_000,
+  labelsCacheFile: string | null = null,
 ): Promise<GatewayCheckReport> {
   const local = loadLocalCatalog(settingsFile);
   const remote = await probeGateway(gatewayUrl, token, timeoutMs);
+  if (labelsCacheFile) {
+    writeLabelCache(labelsCacheFile, gatewayUrl, remote.remoteLabels);
+  }
   const remoteSet = new Set(remote.remoteModelIds);
   const matchedModelCount = local.models.filter((model) => remoteSet.has(model.id)).length;
   return Object.freeze({

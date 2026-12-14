@@ -73,6 +73,9 @@ export function createPluginServer(server: PluginServerContext, deps: PluginServ
     scheduleAdapterConfigSync();
   });
 
+  // Ensure existing managed adapter.json picks up newly added fields (e.g. labelsCacheFile) after plugin upgrades.
+  scheduleAdapterConfigSync();
+
   return async () => {
     stopped = true;
     cancelSettingsTimer();

@@ -126,7 +126,13 @@ it("writes the adapter's field names with 0600 permissions, skips unchanged rewr
     heartbeatSeconds: 0.5,
   });
   expect(JSON.parse(readFileSync(target, "utf8"))).not.toHaveProperty("nodeBinary");
+  expect(JSON.parse(readFileSync(target, "utf8"))).not.toHaveProperty("labelsCacheFile");
   if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
+
+  const labelsCacheFile = join(directory, "model-labels.json");
+  expect(writeAdapterConfig(target, config, { labelsCacheFile })).toBe(true);
+  expect(writeAdapterConfig(target, config, { labelsCacheFile })).toBe(false);
+  expect(JSON.parse(readFileSync(target, "utf8"))).toMatchObject({ labelsCacheFile });
 
   rmSync(target);
   mkdirSync(target);

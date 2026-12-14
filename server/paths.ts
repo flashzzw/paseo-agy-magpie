@@ -14,6 +14,7 @@ export function createPluginPaths(home: string) {
     launcherPath: join(root, "launch.ts"),
     searchPolicyPath: join(root, "search-policy.ts"),
     adapterConfigPath: join(root, "adapter.json"),
+    modelLabelsCachePath: join(root, "model-labels.json"),
     statePath: join(root, "state.json"),
     runtimeEntryDir,
     runtimeLauncherFor: (digest: string) => join(runtimeEntryDir(digest), "launch.ts"),

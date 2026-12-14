@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -47,6 +47,7 @@ describe("adapter/config", () => {
         settingsFile: "magpie-settings.json",
         agyBinary: "./bin/agy",
         profileDir: "./profile",
+        labelsCacheFile: "./model-labels.json",
         appDataDir: "custom-dir",
         upstreamTimeoutSeconds: 45,
         heartbeatSeconds: 0.5,
@@ -59,6 +60,7 @@ describe("adapter/config", () => {
       settingsFile: join(dir, "magpie-settings.json"),
       agyBinary: join(dir, "bin", "agy"),
       profileDir: join(dir, "profile"),
+      labelsCacheFile: join(dir, "model-labels.json"),
       appDataDir: "custom-dir",
       timeoutSeconds: 45,
       heartbeatSeconds: 0.5,
@@ -172,6 +174,7 @@ describe("adapter/launch", () => {
         }),
       );
       const configPath = join(dir, "adapter.json");
+      const labelsCacheFile = join(dir, "model-labels.json");
       writeFileSync(
         configPath,
         JSON.stringify({
@@ -179,6 +182,7 @@ describe("adapter/launch", () => {
           keyFile,
           settingsFile,
           agyBinary: fakeAgy,
+          labelsCacheFile,
         }),
       );
 
@@ -201,6 +205,14 @@ describe("adapter/launch", () => {
         matchedModelCount: 1,
         defaultModel: "gemini/pro",
         defaultLevel: "high",
+      });
+      expect(JSON.parse(readFileSync(labelsCacheFile, "utf8"))).toMatchObject({
+        version: 1,
+        gatewayUrl: `http://127.0.0.1:${port}`,
+        models: {
+          "gemini/pro": { magpieLabel: null, displayName: null, name: null },
+          "remote/extra": { magpieLabel: null, displayName: null, name: null },
+        },
       });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -244,5 +256,85 @@ describe("adapter/launch", () => {
     });
     expect(exitCode).toBe(0);
     expect(capturedModels).toEqual(["offline/model"]);
+  });
+
+  it("backfills gateway magpie_label on cold acp start and serves offline from local label cache afterwards", async () => {
+    let requestCount = 0;
+    const server = http.createServer((req, res) => {
+      requestCount += 1;
+      if (req.url === "/v1/models" && req.headers.authorization === "Bearer demo-token") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "anyrouter/gemini-4-neon",
+                display_name: "Gemini 4 Neon",
+                magpie_label: "Gemini 4 Neon · AnyRouter",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    const keyFile = join(dir, "gateway.key");
+    writeFileSync(keyFile, "demo-token\n");
+    const settingsFile = join(dir, "magpie-settings.json");
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        model: "magpie/anyrouter/gemini-4-neon",
+        customModelsConfig: {
+          customModels: {
+            "magpie/anyrouter/gemini-4-neon": { modelName: "anyrouter/gemini-4-neon" },
+          },
+        },
+      }),
+    );
+    const labelsCacheFile = join(dir, "model-labels.json");
+    const configPath = join(dir, "adapter.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        gatewayUrl: `http://127.0.0.1:${port}`,
+        keyFile,
+        settingsFile,
+        agyBinary: "agy",
+        labelsCacheFile,
+      }),
+    );
+
+    let firstNames: string[] = [];
+    try {
+      const code = await main(["--config", configPath, "acp"], {
+        runServe: async (_cfg, _tok, catalog) => {
+          firstNames = catalog.models.map((m) => m.name);
+          return 0;
+        },
+      });
+      expect(code).toBe(0);
+      expect(firstNames).toEqual(["Gemini 4 Neon · AnyRouter"]);
+      expect(requestCount).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // With the gateway shut down, the second acp launch still resolves the cached label with zero network requests.
+    let secondNames: string[] = [];
+    const secondCode = await main(["--config", configPath, "acp"], {
+      runServe: async (_cfg, _tok, catalog) => {
+        secondNames = catalog.models.map((m) => m.name);
+        return 0;
+      },
+    });
+    expect(secondCode).toBe(0);
+    expect(secondNames).toEqual(["Gemini 4 Neon · AnyRouter"]);
+    expect(requestCount).toBe(1);
   });
 });

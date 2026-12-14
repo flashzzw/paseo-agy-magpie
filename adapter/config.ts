@@ -120,6 +120,7 @@ export interface AdapterRuntimeConfig {
   readonly settingsFile: string;
   readonly agyBinary: string;
   readonly profileDir: string | null;
+  readonly labelsCacheFile: string | null;
   readonly appDataDir: string;
   readonly timeoutSeconds: number;
   readonly heartbeatSeconds: number;
@@ -144,6 +145,7 @@ export function loadAdapterConfig(configPath: string, home: string = homedir()):
   const settingsFile = resolveConfigPath(parsed.settingsFile, "settingsFile", baseDir, true, home)!;
   const agyBinary = resolveConfigPath(parsed.agyBinary, "agyBinary", baseDir, true, home)!;
   const profileDir = resolveConfigPath(parsed.profileDir, "profileDir", baseDir, false, home);
+  const labelsCacheFile = resolveConfigPath(parsed.labelsCacheFile, "labelsCacheFile", baseDir, false, home);
 
   const appDataRaw = parsed.appDataDir === undefined ? "antigravity-acp" : parsed.appDataDir;
   if (
@@ -166,6 +168,7 @@ export function loadAdapterConfig(configPath: string, home: string = homedir()):
     settingsFile,
     agyBinary,
     profileDir,
+    labelsCacheFile,
     appDataDir: appDataRaw,
     timeoutSeconds,
     heartbeatSeconds,
