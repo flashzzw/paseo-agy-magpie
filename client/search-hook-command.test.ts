@@ -7,9 +7,9 @@ it("installs the search hook into the configured profile with safe POSIX quoting
   const resolvedPaths = describeResolvedPaths(settingsSchema.parse({
     profileDir: "/tmp/AGY user's profile",
     nodeBinary: "/usr/bin/node",
-  }));
+  }), { platform: "linux", home: "/home/test" });
   expect(buildSearchHookInstallCommand({
-    resolvedPaths: { ...resolvedPaths, platform: "linux" },
+    resolvedPaths,
     searchPolicyPath: "/tmp/plugin data/search-policy.ts",
   })).toBe("/usr/bin/node '/tmp/plugin data/search-policy.ts' --install '/tmp/AGY user'\"'\"'s profile/config/hooks.json'");
 });

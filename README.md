@@ -107,7 +107,9 @@ v0.2 设置会迁移到 v2：移除 `pythonBinary`、`autoRefreshEnabled` 和 `r
 
 适配器在本地 loopback 地址启动使用随机 token 的 HTTP 代理，处理 Gemini `contents` 清洗、逐回合思考档位注入、SSE 心跳、SSE/JSON 响应兼容、AGY 流式错误帧与断连取消。显式 `generateContent` 请求保留原有思考配置；`streamGenerateContent` 使用当前回合选定的档位。
 
-新建、加载或恢复 ACP 会话时，适配器会从实际 profile 的 `config/mcp_config.json` 读取已启用的 `magpie-web-search` stdio 配置，按需合并到客户端提供的 MCP 列表中。
+新建、加载或恢复 ACP 会话时，适配器会从实际 profile 的 `config/mcp_config.json` 读取已启用的 `magpie-web-search` 配置，支持 stdio 和 Streamable HTTP。HTTP 配置接受 `url` 或兼容字段 `serverUrl`，并将 `headers` 转换为 ACP 头列表。AGY 须在初始化时声明 `mcpCapabilities.http`；未声明时返回明确的会话错误。客户端已提供同名 MCP 时沿用客户端配置，其他 MCP 保持不变。
+
+使用本地模拟模型网关和带认证的 HTTP MCP 验证真实 AGY 链路（不消耗上游模型额度）：`node adapter/tests/smoke-agy.ts --agy <agy.exe> --delay 0 --test-search-http`。
 
 可选搜索策略会拒绝 AGY 内置 `search_web`，引导模型使用 `magpie-web-search` 的 `web_search`。设置页按已保存配置生成安装命令：自定义 profile 使用 `<profileDir>/config/hooks.json`，不会把 hook 放入 `appDataDir`；使用 AGY 默认 profile 时按宿主路径解析。修改 profile 后先保存，再复制新命令。插件不会自动修改 hook 文件。
 

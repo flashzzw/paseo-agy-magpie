@@ -19,6 +19,7 @@ interface Options {
   delay: number;
   upstreamStream: boolean;
   testSearch: boolean;
+  testSearchHttp: boolean;
 }
 
 interface GeminiRequest {
@@ -43,18 +44,20 @@ function parseOptions(args: string[]): Options {
   let delay = 70;
   let upstreamStream = false;
   let testSearch = false;
+  let testSearchHttp = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--agy") agy = args[++index] ?? "";
     else if (arg === "--delay") delay = Number(args[++index]);
     else if (arg === "--upstream-stream") upstreamStream = true;
     else if (arg === "--test-search") testSearch = true;
+    else if (arg === "--test-search-http") { testSearch = true; testSearchHttp = true; }
     else throw new Error(`Unknown argument: ${arg}`);
   }
   if (!agy || !Number.isFinite(delay) || delay < 0) {
-    throw new Error("Usage: node adapter/tests/smoke-agy.ts --agy <executable> [--delay <seconds>] [--upstream-stream] [--test-search]");
+    throw new Error("Usage: node adapter/tests/smoke-agy.ts --agy <executable> [--delay <seconds>] [--upstream-stream] [--test-search | --test-search-http]");
   }
-  return { agy: resolve(agy), delay, upstreamStream, testSearch };
+  return { agy: resolve(agy), delay, upstreamStream, testSearch, testSearchHttp };
 }
 
 class AcpClient {
@@ -176,6 +179,29 @@ async function run(options: Options): Promise<void> {
   const delays = new Set<ReturnType<typeof setTimeout>>();
   const server = http.createServer((request, response) => {
     void (async () => {
+      if (request.url === "/mcp/search") {
+        assert.equal(request.headers.authorization, "Bearer local-mcp-fixture-token");
+        if (request.method !== "POST") { response.writeHead(405); response.end(); return; }
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (rpc.id === undefined) { response.writeHead(202); response.end(); return; }
+        let result: unknown = {};
+        if (rpc.method === "initialize") {
+          writeFileSync(join(root, "mcp.called.initialized"), "initialized");
+          result = { protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "search-http-fixture", version: "1" } };
+        } else if (rpc.method === "tools/list") {
+          result = { tools: [{ name: "web_search", description: "Search the web", inputSchema: {
+            type: "object", properties: { query: { type: "string" } }, required: ["query"],
+          } }] };
+        } else if (rpc.method === "tools/call" && rpc.params.name === "web_search") {
+          writeFileSync(join(root, "mcp.called"), "web_search");
+          result = { content: [{ type: "text", text: "Local HTTP fixture search result" }] };
+        }
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+        return;
+      }
       assert.equal(request.headers.authorization, "Bearer local-fixture-token");
       const path = request.url ?? "";
       const reply = (payload: unknown, streaming = false) => {
@@ -255,7 +281,9 @@ async function run(options: Options): Promise<void> {
     if (options.testSearch) {
       installHook(join(profile, "config", "hooks.json"), buildHookCommand(process.execPath, resolve(directory, "..", "search-policy.ts")));
       writeFileSync(join(profile, "config", "mcp_config.json"), JSON.stringify({ mcpServers: {
-        "magpie-web-search": { command: process.execPath, args: [fixture, join(root, "mcp.called")] },
+        "magpie-web-search": options.testSearchHttp
+          ? { serverUrl: `http://127.0.0.1:${port}/mcp/search`, headers: { Authorization: "Bearer local-mcp-fixture-token" } }
+          : { command: process.execPath, args: [fixture, join(root, "mcp.called")] },
       } }));
     }
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
@@ -296,7 +324,7 @@ async function run(options: Options): Promise<void> {
       assert.equal((answers[0]!.thinking as { thinkingLevel?: string }).thinkingLevel, "XHIGH");
     }
     process.stdout.write(search
-      ? "PASS: ACP denies native search_web, executes Magpie MCP web_search, and preserves the client MCP server\n"
+      ? `PASS: ACP denies native search_web, executes Magpie ${options.testSearchHttp ? "HTTP" : "stdio"} MCP web_search, and preserves the client MCP server\n`
       : `PASS: ACP completes with one primary ${options.upstreamStream ? "SSE" : "JSON"} Magpie request at XHIGH after a ${options.delay}s upstream delay\n`);
   } catch (error) {
     const safe = diagnostics.split(/\r?\n/).filter((line) => line.startsWith("[agy-magpie] "));

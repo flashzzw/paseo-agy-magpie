@@ -103,6 +103,86 @@ describe("adapter/acp", () => {
     expect(options.levelFor("unknown/model")).toBeNull();
   });
 
+  it.each(["url", "serverUrl"])("loads HTTP search MCP using %s and preserves authentication headers", (urlKey) => {
+    const mcpPath = join(dir, "mcp_config.json");
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { [MAGPIE_SEARCH]: {
+      [urlKey]: "http://127.0.0.1:8790/mcp/magpie/web-search",
+      headers: { Authorization: "Bearer fixture-token", "X-Client": "paseo" },
+    } } }));
+    expect(loadSearchMcp(mcpPath)).toEqual({
+      type: "http", name: MAGPIE_SEARCH, url: "http://127.0.0.1:8790/mcp/magpie/web-search",
+      headers: [{ name: "Authorization", value: "Bearer fixture-token" }, { name: "X-Client", value: "paseo" }],
+    });
+  });
+
+  it("accepts HTTPS without headers and skips disabled HTTP servers", () => {
+    const mcpPath = join(dir, "mcp_config.json");
+    const server = { url: "https://example.com/mcp" };
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { [MAGPIE_SEARCH]: server } }));
+    expect(loadSearchMcp(mcpPath)).toEqual({ type: "http", name: MAGPIE_SEARCH, ...server, headers: [] });
+    for (const disabled of [{ enabled: false }, { disabled: true }]) {
+      writeFileSync(mcpPath, JSON.stringify({ mcpServers: { [MAGPIE_SEARCH]: { ...server, ...disabled } } }));
+      expect(loadSearchMcp(mcpPath)).toBeNull();
+    }
+  });
+
+  it.each([
+    { url: "file:///private/fixture-token" },
+    { serverUrl: "not-a-url" },
+    { url: 42 },
+    { url: "https://example.com/mcp", headers: { Authorization: 42 } },
+    { url: "https://example.com/mcp", headers: ["fixture-token"] },
+  ])("rejects invalid HTTP configuration without exposing values: %j", (server) => {
+    const mcpPath = join(dir, "mcp_config.json");
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { [MAGPIE_SEARCH]: server } }));
+    expect(() => loadSearchMcp(mcpPath)).toThrow("magpie-web-search HTTP MCP requires an HTTP(S) URL and string headers");
+  });
+
+  it.each(["session/new", "session/load", "session/resume"])("injects HTTP search in %s after capability negotiation", async (method) => {
+    const mcpPath = join(dir, "mcp_config.json");
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { [MAGPIE_SEARCH]: {
+      serverUrl: "http://127.0.0.1:8790/mcp/magpie/web-search", headers: { Authorization: "Bearer fixture-token" },
+    } } }));
+    const childStdin = new PassThrough();
+    const childStdout = new PassThrough();
+    const source = new PassThrough();
+    const sent: string[] = [];
+    childStdin.on("data", (chunk) => sent.push(chunk.toString("utf8")));
+    childStdin.on("finish", () => childStdout.end());
+    const relay = new Relay({ stdin: childStdin, stdout: childStdout, waitExit: async () => 0 }, new SessionOptions(catalog), {
+      source, searchMcp: loadSearchMcp(mcpPath), target: { write: () => source.end(JSON.stringify({
+        jsonrpc: "2.0", id: 2, method, params: { cwd: dir, sessionId: "existing", mcpServers: [{ name: "paseo" }] },
+      }) + "\n") },
+    });
+    childStdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } }) + "\n");
+    expect(await relay.run()).toBe(0);
+    expect(JSON.parse(sent.join("").trim()).params.mcpServers).toEqual([
+      { name: "paseo" },
+      { type: "http", name: MAGPIE_SEARCH, url: "http://127.0.0.1:8790/mcp/magpie/web-search", headers: [{ name: "Authorization", value: "Bearer fixture-token" }] },
+    ]);
+  });
+
+  it("keeps the client's same-name HTTP MCP and reports missing HTTP capability before injection", async () => {
+    const childStdin = new PassThrough();
+    const childStdout = new PassThrough();
+    const sent: string[] = [];
+    const replies: Record<string, any>[] = [];
+    const http = { type: "http" as const, name: MAGPIE_SEARCH, url: "https://example.com/mcp", headers: [] };
+    childStdin.on("data", (chunk) => sent.push(chunk.toString("utf8")));
+    childStdin.on("finish", () => childStdout.end());
+    const relay = new Relay({ stdin: childStdin, stdout: childStdout, waitExit: async () => 0 }, new SessionOptions(catalog), {
+      source: [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { mcpServers: [http] } }) + "\n",
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { mcpServers: [] } }) + "\n",
+      ],
+      searchMcp: http, target: { write: (line) => replies.push(JSON.parse(line)) },
+    });
+    expect(await relay.run()).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).params.mcpServers).toEqual([http]);
+    expect(replies).toEqual([{ jsonrpc: "2.0", id: 2, error: { code: -32602, message: "agy does not advertise HTTP MCP support for magpie-web-search" } }]);
+  });
+
   it("relays ACP messages, merges magpie-web-search, intercepts thinking updates, and filters garbage stdout", async () => {
     const options = new SessionOptions(catalog);
     const childStdin = new PassThrough();

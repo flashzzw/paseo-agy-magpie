@@ -27,12 +27,21 @@ export interface AcpMcpEnvVar {
   value: string;
 }
 
-export interface AcpMcpServer {
+export interface AcpStdioMcpServer {
   name: string;
   command: string;
   args: string[];
   env: AcpMcpEnvVar[];
 }
+
+export interface AcpHttpMcpServer {
+  type: "http";
+  name: string;
+  url: string;
+  headers: { name: string; value: string }[];
+}
+
+export type AcpMcpServer = AcpStdioMcpServer | AcpHttpMcpServer;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -43,7 +52,7 @@ function titleCase(value: string): string {
 }
 
 /**
- * Loads the `magpie-web-search` stdio MCP entry from AGY's `mcp_config.json`
+ * Loads the `magpie-web-search` stdio or HTTP MCP entry from AGY's `mcp_config.json`
  * so it can be merged when an ACP client supplies its own MCP server list.
  */
 export function loadSearchMcp(mcpConfigPath: string): AcpMcpServer | null {
@@ -67,10 +76,35 @@ export function loadSearchMcp(mcpConfigPath: string): AcpMcpServer | null {
     return null;
   }
   if (!isPlainObject(server)) {
-    throw new Error("magpie-web-search must be configured as a stdio MCP server");
+    throw new Error("magpie-web-search must be configured as a stdio or HTTP MCP server");
   }
   if (server.disabled || server.enabled === false) {
     return null;
+  }
+  if (server.url !== undefined || server.serverUrl !== undefined || server.type === "http") {
+    const url = server.url ?? server.serverUrl;
+    const headers = server.headers === undefined ? {} : server.headers;
+    let validUrl = false;
+    if (typeof url === "string") {
+      try {
+        const parsed = new URL(url);
+        validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        // Report only the invalid field shape; URLs and headers may contain credentials.
+      }
+    }
+    if (
+      typeof url !== "string" || !validUrl || !isPlainObject(headers) ||
+      !Object.values(headers).every((value): value is string => typeof value === "string")
+    ) {
+      throw new Error("magpie-web-search HTTP MCP requires an HTTP(S) URL and string headers");
+    }
+    return {
+      type: "http",
+      name: MAGPIE_SEARCH,
+      url,
+      headers: Object.entries(headers).map(([name, value]) => ({ name, value: value as string })),
+    };
   }
   const command = server.command;
   const args = server.args === undefined ? [] : server.args;
@@ -263,6 +297,7 @@ export class Relay {
   private readonly searchMcp: AcpMcpServer | null;
   private readonly warn: (message: string) => void;
   private native: Record<string, unknown>[] = [];
+  private supportsHttpMcp = false;
 
   constructor(child: RelayChild | null, options: SessionOptions, relayOptions: RelayOptions = {}) {
     this.child = child;
@@ -279,6 +314,10 @@ export class Relay {
 
   decorate(message: Record<string, unknown>): void {
     const result = message.result;
+    if (isPlainObject(result) && isPlainObject(result.agentCapabilities)) {
+      const capabilities = result.agentCapabilities.mcpCapabilities;
+      this.supportsHttpMcp = isPlainObject(capabilities) && capabilities.http === true;
+    }
     const params = message.params;
     const update = isPlainObject(params) ? params.update : undefined;
     const container = isPlainObject(update) ? update : isPlainObject(result) ? result : null;
@@ -339,6 +378,13 @@ export class Relay {
               Array.isArray(servers) &&
               !servers.some((server) => isPlainObject(server) && server.name === MAGPIE_SEARCH)
             ) {
+              if ("type" in this.searchMcp && this.searchMcp.type === "http" && !this.supportsHttpMcp) {
+                this.emit({ jsonrpc: "2.0", id: request.id, error: {
+                  code: -32602,
+                  message: "agy does not advertise HTTP MCP support for magpie-web-search",
+                } });
+                continue;
+              }
               request.params = { ...params, mcpServers: [...servers, this.searchMcp] };
               line = `${JSON.stringify(request)}\n`;
             }

@@ -4,7 +4,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { stripBom } from "./config.ts";
@@ -69,7 +69,8 @@ export function buildHookCommand(
   scriptPath: string = process.argv[1] || fileURLToPath(import.meta.url),
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const args = [resolve(nodeBinary), resolve(scriptPath)];
+  const pathApi = platform === "win32" ? win32 : posix;
+  const args = [pathApi.resolve(nodeBinary), pathApi.resolve(scriptPath)];
   if (platform === "win32") {
     const command = args.map(quoteWindowsArg).join(" ");
     // Windows cmd.exe strips outer quotes when the command starts with a quoted executable.

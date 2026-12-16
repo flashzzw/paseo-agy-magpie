@@ -8,7 +8,7 @@ The plugin materializes its adapter under `plugin-data/agy-magpie/` in the Paseo
 
 ACP startup reads the model list and thinking presets from local `magpie-settings.json`, and resolves missing display names from a gateway-scoped local cache (`plugin-data/agy-magpie/model-labels.json`, preferring `magpie_label` over `display_name` and `name`). When every model already has a local label or hits the cache, startup makes zero blocking network requests; only a cache miss triggers a bounded 800 ms `/v1/models` backfill that falls back silently to the model ID if the gateway is slow or offline. Local configuration and the key file must remain valid; generation still requires an available gateway.
 
-The protocol bridge handles Gemini contents cleanup, per-turn thinking levels, SSE heartbeats, SSE/JSON responses, upstream errors and cancellation, profile isolation, and merging the existing `magpie-web-search` MCP entry into ACP sessions. Non-streaming conversion belongs to the Magpie gateway.
+The protocol bridge handles Gemini contents cleanup, per-turn thinking levels, SSE heartbeats, SSE/JSON responses, upstream errors and cancellation, profile isolation, and merging the existing `magpie-web-search` MCP entry into ACP sessions. Search supports stdio and Streamable HTTP (`url` or `serverUrl`, with headers); HTTP injection requires AGY's advertised HTTP MCP capability. Client-supplied entries with the same name take precedence. Non-streaming conversion belongs to the Magpie gateway.
 
 Model browsing, file watching, and discovery refresh scheduling belong to Paseo / Model Sync. This plugin does not poll catalogs or write `providers.antigravity.models`. If a nonempty static override is detected, Settings directs you to clear it in Model Sync.
 

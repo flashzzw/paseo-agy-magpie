@@ -8,7 +8,7 @@
 
 ACP 启动从本地 `magpie-settings.json` 读取模型列表与思考档位，并通过按网关隔离的本地标签缓存（`plugin-data/agy-magpie/model-labels.json`，优先级为本地 `label` > `magpie_label` > `display_name` > `name` > 模型 ID）补齐缺失的显示名。全部模型自带本地标签或命中缓存时零阻塞网络请求；仅在缓存未命中时发起不超过 800 ms 的 `/v1/models` 补拉并落盘，超时或离线自动静默回退模型 ID。本地配置和密钥文件必须有效；生成请求仍需网关可用。
 
-协议桥接负责 Gemini contents 清洗、逐回合思考档位、SSE 心跳、SSE/JSON 响应兼容、上游错误与取消、profile 隔离，以及将已有 `magpie-web-search` MCP 配置合并进 ACP 会话。非流式转换由 Magpie 网关负责。
+协议桥接负责 Gemini contents 清洗、逐回合思考档位、SSE 心跳、SSE/JSON 响应兼容、上游错误与取消、profile 隔离，以及将已有 `magpie-web-search` MCP 配置合并进 ACP 会话。搜索支持 stdio 和 Streamable HTTP（`url` 或 `serverUrl`，含 headers）；注入 HTTP 配置前检查 AGY 声明的 HTTP MCP 能力，客户端已提供的同名条目优先。非流式转换由 Magpie 网关负责。
 
 模型目录展示、文件监听与 discovery refresh 调度交由 Paseo / Model Sync。本插件不轮询目录，也不写入 `providers.antigravity.models`；发现非空静态覆盖时，设置页会提示前往 Model Sync 清理。
 

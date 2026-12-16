@@ -28,8 +28,7 @@ describe("adapter/search-policy", () => {
       "/usr/bin/node '/tmp/my dir/search-policy.ts'",
     );
     const winCmd = buildHookCommand("C:\\Program Files\\nodejs\\node.exe", "C:\\a b\\search-policy.ts", "win32");
-    expect(winCmd.startsWith('""')).toBe(true);
-    expect(winCmd.endsWith('""')).toBe(true);
+    expect(winCmd).toBe('""C:\\Program Files\\nodejs\\node.exe" "C:\\a b\\search-policy.ts""');
   });
 
   it("installs hook atomically, preserves unrelated hooks, and is idempotent", () => {
